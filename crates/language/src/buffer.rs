@@ -6261,6 +6261,36 @@ mod tests {
     use settings::SettingsStore;
 
     #[gpui::test]
+    fn test_revision_observer_captures_intermediate_edits(cx: &mut TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let revisions = Rc::new(RefCell::new(Vec::new()));
+        let observed = revisions.clone();
+        let buffer = cx.new(|cx| Buffer::local("a", cx));
+        buffer.update(cx, |buffer, cx| {
+            buffer.set_revision_observer(
+                move |buffer, _| observed.borrow_mut().push(buffer.text()),
+                cx,
+            );
+            buffer.edit([(1..1, "b")], None, cx);
+            buffer.finalize_last_transaction();
+            buffer.edit([(2..2, "c")], None, cx);
+            buffer.finalize_last_transaction();
+            assert!(buffer.undo(cx).is_some());
+            assert!(buffer.redo(cx).is_some());
+        });
+
+        assert_eq!(
+            &*revisions.borrow(),
+            &["a", "ab", "abc", "ab", "abc"],
+        );
+    }
+
+    #[gpui::test]
     fn test_undo_during_async_autoindent(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
