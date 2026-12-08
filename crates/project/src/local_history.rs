@@ -3,6 +3,7 @@
 //! Each revision is an immutable UTF-8 snapshot, published only after the
 //! contents have been written and synced. History is independent of Git.
 
+use futures::channel::oneshot;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -133,27 +134,41 @@ struct PendingRevision {
     timestamp_nanos: u128,
 }
 
+enum HistoryCommand {
+    Record(PendingRevision),
+    Flush(oneshot::Sender<io::Result<()>>),
+}
+
 /// One FIFO writer per local buffer store. Disk I/O and text materialization
 /// happen on the worker, never on the editor's UI thread.
 #[derive(Clone)]
 pub(crate) struct HistoryWriter {
-    sender: mpsc::Sender<PendingRevision>,
+    sender: mpsc::Sender<HistoryCommand>,
 }
 
 impl HistoryWriter {
     pub(crate) fn new(history: LocalHistory) -> io::Result<Self> {
-        let (sender, receiver) = mpsc::channel::<PendingRevision>();
+        let (sender, receiver) = mpsc::channel::<HistoryCommand>();
         std::thread::Builder::new()
             .name("local-history".into())
             .spawn(move || {
-                while let Ok(revision) = receiver.recv() {
-                    let contents = revision.snapshot.text_with_line_endings();
-                    if let Err(error) = history.record(
-                        &revision.path,
-                        contents.as_bytes(),
-                        revision.timestamp_nanos,
-                    ) {
-                        log::error!("Failed to record local history: {error}");
+                let mut failure = None;
+                while let Ok(command) = receiver.recv() {
+                    match command {
+                        HistoryCommand::Record(revision) => {
+                            let contents = revision.snapshot.text_with_line_endings();
+                            if let Err(error) = history.record(
+                                &revision.path,
+                                contents.as_bytes(),
+                                revision.timestamp_nanos,
+                            ) {
+                                log::error!("Failed to record local history: {error}");
+                                failure = Some(error);
+                            }
+                        }
+                        HistoryCommand::Flush(done) => {
+                            let _ = done.send(failure.take().map_or(Ok(()), Err));
+                        }
                     }
                 }
             })?;
@@ -165,9 +180,27 @@ impl HistoryWriter {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        if self.sender.send(PendingRevision { path, snapshot, timestamp_nanos }).is_err() {
+        if self
+            .sender
+            .send(HistoryCommand::Record(PendingRevision {
+                path,
+                snapshot,
+                timestamp_nanos,
+            }))
+            .is_err()
+        {
             log::error!("Local history worker has stopped");
         }
+    }
+
+    pub(crate) async fn flush(&self) -> io::Result<()> {
+        let (done, completion) = oneshot::channel();
+        self.sender
+            .send(HistoryCommand::Flush(done))
+            .map_err(|_| io::Error::other("local history worker has stopped"))?;
+        completion
+            .await
+            .map_err(|_| io::Error::other("local history worker has stopped"))?
     }
 }
 
