@@ -276,6 +276,16 @@ impl LocalHistory {
     }
 }
 
+/// Read an existing regular file without treating a missing file as an empty file.
+pub fn read_live_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => fs::read(path).map(Some),
+        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, "recovery target is not a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Apply one selected historical edit only if the preview still matches.
 pub fn restore_fragment(
     expected: &str,
