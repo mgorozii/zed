@@ -34,8 +34,12 @@
       // "ctrl-+": "editor::UnfoldLines", // TODO: `ctrl-numpad+` (numpad not implemented)
       "alt-shift-g": "editor::SplitSelectionIntoLines",
       "alt-j": ["editor::SelectNext", { "replace_newest": false }],
-      "alt-shift-j": ["editor::SelectPrevious", { "replace_newest": false }],
+      "alt-shift-j": "editor::UndoSelection",
+      "ctrl-alt-shift-j": "editor::SelectAllMatches",
       "ctrl-/": ["editor::ToggleComments", { "advance_downwards": true, "comment_empty_lines": true }],
+      "ctrl-shift-/": "editor::ToggleBlockComments",
+      "ctrl-shift-m": "editor::MoveToEnclosingBracket",
+      "ctrl-shift-c": "editor::CopyPath",
       "ctrl-w": "editor::SelectLargerSyntaxNode",
       "ctrl-shift-w": "editor::SelectSmallerSyntaxNode",
       "shift-alt-up": "editor::MoveLineUp",
@@ -117,6 +121,7 @@
   {
     "context": "Workspace",
     "bindings": {
+      "ctrl-s": "workspace::SaveAll",
       "ctrl-shift-f12": "workspace::ToggleAllDocks",
       "ctrl-shift-r": ["pane::DeploySearch", { "replace_enabled": true }],
       "alt-shift-f10": "task::Spawn",
