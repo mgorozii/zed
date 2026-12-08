@@ -6027,6 +6027,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_cycle_editor_keymap() {
+        assert_eq!(next_editor_keymap(BaseKeymap::Zed), BaseKeymap::JetBrains);
+        assert_eq!(next_editor_keymap(BaseKeymap::JetBrains), BaseKeymap::VSCode);
+        assert_eq!(next_editor_keymap(BaseKeymap::VSCode), BaseKeymap::Zed);
+        for other in [
+            BaseKeymap::Atom,
+            BaseKeymap::Emacs,
+            BaseKeymap::SublimeText,
+            BaseKeymap::TextMate,
+            BaseKeymap::Cursor,
+            BaseKeymap::None,
+        ] {
+            assert_eq!(next_editor_keymap(other), BaseKeymap::Zed);
+        }
+    }
+
+    #[gpui::test]
+    fn test_editor_keymap_compatibility(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+
+        for (default, overlay, key, context, expected) in [
+            ("keymaps/default-macos.json", "keymaps/macos/jetbrains.json", "cmd-alt-/", "Editor", "editor::ToggleBlockComments"),
+            ("keymaps/default-macos.json", "keymaps/macos/jetbrains.json", "ctrl-cmd-g", "Editor", "editor::SelectAllMatches"),
+            ("keymaps/default-macos.json", "keymaps/macos/jetbrains.json", "f1", "Editor", "editor::Hover"),
+            ("keymaps/default-macos.json", "keymaps/macos/jetbrains.json", "cmd-s", "Workspace", "workspace::SaveAll"),
+            ("keymaps/default-linux.json", "keymaps/linux/jetbrains.json", "ctrl-shift-/", "Editor", "editor::ToggleBlockComments"),
+            ("keymaps/default-linux.json", "keymaps/linux/jetbrains.json", "ctrl-alt-shift-j", "Editor", "editor::SelectAllMatches"),
+            ("keymaps/default-linux.json", "keymaps/linux/jetbrains.json", "alt-shift-j", "Editor", "editor::UndoSelection"),
+            ("keymaps/default-linux.json", "keymaps/linux/jetbrains.json", "ctrl-shift-m", "Editor", "editor::MoveToEnclosingBracket"),
+            ("keymaps/default-linux.json", "keymaps/linux/jetbrains.json", "ctrl-s", "Workspace", "workspace::SaveAll"),
+            ("keymaps/default-windows.json", "keymaps/linux/jetbrains.json", "ctrl-s", "Workspace", "workspace::SaveAll"),
+            ("keymaps/default-macos.json", "keymaps/macos/vscode.json", "shift-f12", "Editor", "editor::FindAllReferences"),
+            ("keymaps/default-linux.json", "keymaps/linux/vscode.json", "shift-f12", "Editor", "editor::FindAllReferences"),
+            ("keymaps/default-windows.json", "keymaps/linux/vscode.json", "shift-f12", "Editor", "editor::FindAllReferences"),
+            ("keymaps/default-macos.json", "keymaps/macos/vscode.json", "f1", "Workspace", "command_palette::Toggle"),
+        ] {
+            let bindings = base_keymap_bindings_for(default, overlay, key, context, cx);
+            assert_eq!(
+                bindings.first().map(String::as_str),
+                Some(expected),
+                "{overlay}: {key} in {context}: {bindings:?}",
+            );
+        }
+    }
+
     #[gpui::test]
     async fn test_base_keymap(cx: &mut gpui::TestAppContext) {
         let executor = cx.executor();
