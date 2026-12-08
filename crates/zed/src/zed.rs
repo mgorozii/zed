@@ -127,6 +127,14 @@ actions!(
         HideOthers,
         /// Minimizes the current window.
         Minimize,
+        /// Switches to the native Zed keyboard shortcuts.
+        UseZedKeymap,
+        /// Switches to the IntelliJ IDEA / JetBrains keyboard shortcuts.
+        UseJetBrainsKeymap,
+        /// Switches to the Visual Studio Code keyboard shortcuts.
+        UseVSCodeKeymap,
+        /// Cycles between Zed, JetBrains and VS Code keyboard shortcuts.
+        CycleEditorKeymap,
         /// Opens the default settings file.
         OpenDefaultSettings,
         /// Opens project-specific settings file.
@@ -908,6 +916,20 @@ async fn initialize_agent_panel(
     anyhow::Ok(())
 }
 
+fn next_editor_keymap(current: BaseKeymap) -> BaseKeymap {
+    match current {
+        BaseKeymap::Zed => BaseKeymap::JetBrains,
+        BaseKeymap::JetBrains => BaseKeymap::VSCode,
+        _ => BaseKeymap::Zed,
+    }
+}
+
+fn set_editor_keymap(fs: Arc<dyn Fs>, keymap: BaseKeymap, cx: &mut App) {
+    update_settings_file(fs, cx, move |settings, _| {
+        settings.base_keymap = Some(keymap.into());
+    });
+}
+
 fn register_actions(
     app_state: Arc<AppState>,
     workspace: &mut Workspace,
@@ -915,6 +937,34 @@ fn register_actions(
     cx: &mut Context<Workspace>,
 ) {
     workspace
+        .register_action({
+            let fs = app_state.fs.clone();
+            move |_, _: &UseZedKeymap, _, cx| {
+                set_editor_keymap(fs.clone(), BaseKeymap::Zed, cx);
+            }
+        })
+        .register_action({
+            let fs = app_state.fs.clone();
+            move |_, _: &UseJetBrainsKeymap, _, cx| {
+                set_editor_keymap(fs.clone(), BaseKeymap::JetBrains, cx);
+            }
+        })
+        .register_action({
+            let fs = app_state.fs.clone();
+            move |_, _: &UseVSCodeKeymap, _, cx| {
+                set_editor_keymap(fs.clone(), BaseKeymap::VSCode, cx);
+            }
+        })
+        .register_action({
+            let fs = app_state.fs.clone();
+            move |_, _: &CycleEditorKeymap, _, cx| {
+                update_settings_file(fs.clone(), cx, |settings, cx| {
+                    let current = settings.base_keymap.map(BaseKeymap::from)
+                        .unwrap_or_else(|| *BaseKeymap::get_global(cx));
+                    settings.base_keymap = Some(next_editor_keymap(current).into());
+                });
+            }
+        })
         .register_action(|_, _: &OpenDocs, _, cx| cx.open_url(DOCS_URL))
         .register_action(|_, _: &OpenStatusPage, _, cx| cx.open_url(STATUS_URL))
         .register_action(|_, _: &GetMerch, _, cx| cx.open_url(MERCH_URL))
@@ -6049,20 +6099,104 @@ mod tests {
         init_keymap_test(cx);
 
         for (default, overlay, key, context, expected) in [
-            ("keymaps/default-macos.json", "keymaps/macos/jetbrains.json", "cmd-alt-/", "Editor", "editor::ToggleBlockComments"),
-            ("keymaps/default-macos.json", "keymaps/macos/jetbrains.json", "ctrl-cmd-g", "Editor", "editor::SelectAllMatches"),
-            ("keymaps/default-macos.json", "keymaps/macos/jetbrains.json", "f1", "Editor", "editor::Hover"),
-            ("keymaps/default-macos.json", "keymaps/macos/jetbrains.json", "cmd-s", "Workspace", "workspace::SaveAll"),
-            ("keymaps/default-linux.json", "keymaps/linux/jetbrains.json", "ctrl-shift-/", "Editor", "editor::ToggleBlockComments"),
-            ("keymaps/default-linux.json", "keymaps/linux/jetbrains.json", "ctrl-alt-shift-j", "Editor", "editor::SelectAllMatches"),
-            ("keymaps/default-linux.json", "keymaps/linux/jetbrains.json", "alt-shift-j", "Editor", "editor::UndoSelection"),
-            ("keymaps/default-linux.json", "keymaps/linux/jetbrains.json", "ctrl-shift-m", "Editor", "editor::MoveToEnclosingBracket"),
-            ("keymaps/default-linux.json", "keymaps/linux/jetbrains.json", "ctrl-s", "Workspace", "workspace::SaveAll"),
-            ("keymaps/default-windows.json", "keymaps/linux/jetbrains.json", "ctrl-s", "Workspace", "workspace::SaveAll"),
-            ("keymaps/default-macos.json", "keymaps/macos/vscode.json", "shift-f12", "Editor", "editor::FindAllReferences"),
-            ("keymaps/default-linux.json", "keymaps/linux/vscode.json", "shift-f12", "Editor", "editor::FindAllReferences"),
-            ("keymaps/default-windows.json", "keymaps/linux/vscode.json", "shift-f12", "Editor", "editor::FindAllReferences"),
-            ("keymaps/default-macos.json", "keymaps/macos/vscode.json", "f1", "Workspace", "command_palette::Toggle"),
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/jetbrains.json",
+                "cmd-alt-/",
+                "Editor",
+                "editor::ToggleBlockComments",
+            ),
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/jetbrains.json",
+                "ctrl-cmd-g",
+                "Editor",
+                "editor::SelectAllMatches",
+            ),
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/jetbrains.json",
+                "f1",
+                "Editor",
+                "editor::Hover",
+            ),
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/jetbrains.json",
+                "cmd-s",
+                "Workspace",
+                "workspace::SaveAll",
+            ),
+            (
+                "keymaps/default-linux.json",
+                "keymaps/linux/jetbrains.json",
+                "ctrl-shift-/",
+                "Editor",
+                "editor::ToggleBlockComments",
+            ),
+            (
+                "keymaps/default-linux.json",
+                "keymaps/linux/jetbrains.json",
+                "ctrl-alt-shift-j",
+                "Editor",
+                "editor::SelectAllMatches",
+            ),
+            (
+                "keymaps/default-linux.json",
+                "keymaps/linux/jetbrains.json",
+                "alt-shift-j",
+                "Editor",
+                "editor::UndoSelection",
+            ),
+            (
+                "keymaps/default-linux.json",
+                "keymaps/linux/jetbrains.json",
+                "ctrl-shift-m",
+                "Editor",
+                "editor::MoveToEnclosingBracket",
+            ),
+            (
+                "keymaps/default-linux.json",
+                "keymaps/linux/jetbrains.json",
+                "ctrl-s",
+                "Workspace",
+                "workspace::SaveAll",
+            ),
+            (
+                "keymaps/default-windows.json",
+                "keymaps/linux/jetbrains.json",
+                "ctrl-s",
+                "Workspace",
+                "workspace::SaveAll",
+            ),
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/vscode.json",
+                "shift-f12",
+                "Editor",
+                "editor::FindAllReferences",
+            ),
+            (
+                "keymaps/default-linux.json",
+                "keymaps/linux/vscode.json",
+                "shift-f12",
+                "Editor",
+                "editor::FindAllReferences",
+            ),
+            (
+                "keymaps/default-windows.json",
+                "keymaps/linux/vscode.json",
+                "shift-f12",
+                "Editor",
+                "editor::FindAllReferences",
+            ),
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/vscode.json",
+                "f1",
+                "Workspace",
+                "command_palette::Toggle",
+            ),
         ] {
             let bindings = base_keymap_bindings_for(default, overlay, key, context, cx);
             assert_eq!(
@@ -6184,15 +6318,7 @@ mod tests {
         );
 
         // Test the VSCode keymap overlay
-        app_state
-            .fs
-            .save(
-                paths::settings_file(),
-                &r#"{"base_keymap": "VSCode"}"#.into(),
-                Default::default(),
-            )
-            .await
-            .unwrap();
+        cx.update(|cx| set_editor_keymap(app_state.fs.clone(), BaseKeymap::VSCode, cx));
 
         executor.run_until_parked();
 
@@ -6212,6 +6338,12 @@ mod tests {
             vec![("backspace", &ActionB), ("f5", &Start)],
             line!(),
         );
+
+        // Switching back to Zed must keep the user's custom binding.
+        cx.update(|cx| set_editor_keymap(app_state.fs.clone(), BaseKeymap::Zed, cx));
+        executor.run_until_parked();
+        cx.update(|cx| assert_eq!(*BaseKeymap::get_global(cx), BaseKeymap::Zed));
+        assert_key_bindings_for(window.into(), cx, vec![("backspace", &ActionB)], line!());
     }
 
     #[gpui::test]
