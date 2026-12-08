@@ -713,4 +713,34 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"unchanged");
     }
 
+    #[test]
+    fn monotonic_clock_is_global_across_files_and_restarts() {
+        let directory = tempfile::tempdir().unwrap();
+        let a = file("a");
+        let b = file("b");
+        {
+            let history = LocalHistory::new(directory.path().to_owned());
+            history.record(&a, b"A", 100).unwrap();
+            history.record(&b, b"B", 90).unwrap();
+        }
+        let history = LocalHistory::new(directory.path().to_owned());
+        history.record(&a, b"C", 80).unwrap();
+        assert_eq!(history.timeline(a.parent().unwrap()).unwrap().iter().map(|entry| entry.revision.timestamp_nanos).collect::<Vec<_>>(), vec![102, 101, 100]);
+        let at = history.state_at(a.parent().unwrap(), 101).unwrap();
+        assert_eq!(at[&a].read().unwrap(), b"A");
+        assert_eq!(at[&b].read().unwrap(), b"B");
+    }
+
+    #[test]
+    fn rebuilds_global_clock_if_index_is_lost() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let a = file("a");
+        let b = file("b");
+        history.record(&a, b"A", 100).unwrap();
+        fs::remove_file(directory.path().join(".clock")).unwrap();
+        history.record(&b, b"B", 1).unwrap();
+        assert_eq!(history.revisions(&b).unwrap()[0].timestamp_nanos, 101);
+    }
+
 }
