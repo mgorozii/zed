@@ -802,4 +802,27 @@ mod tests {
         assert_eq!(history.revisions(&b).unwrap()[0].timestamp_nanos, 101);
     }
 
+    #[test]
+    fn recovery_scope_guard_rejects_escape_and_accepts_missing_descendants() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        fs::create_dir(&root).unwrap();
+        assert!(validate_recovery_target(&root, &root.join("missing/nested/file")).is_ok());
+        assert!(validate_recovery_target(&root, &directory.path().join("outside")).is_err());
+        assert!(validate_recovery_target(&root, &root.join("../outside")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_scope_guard_rejects_symlink_ancestors() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        let outside = directory.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("alias")).unwrap();
+        assert!(validate_recovery_target(&root, &root.join("alias/new")).is_err());
+        assert!(!outside.join("new").exists());
+    }
+
 }
