@@ -1,6 +1,16 @@
-//! Persistent local file history.
+//! Persistent local file history for local text buffers.
+//!
+//! Each revision is an immutable UTF-8 snapshot, published only after the
+//! contents have been written and synced. History is independent of Git.
 
-use std::{io, path::{Path, PathBuf}};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 pub struct LocalHistory {
     root: PathBuf,
@@ -8,13 +18,18 @@ pub struct LocalHistory {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Revision {
+    /// Unix nanoseconds, incremented if necessary to preserve revision order.
     pub timestamp_nanos: u128,
     path: PathBuf,
 }
 
 impl Revision {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn read(&self) -> io::Result<Vec<u8>> {
-        todo!()
+        fs::read(&self.path)
     }
 }
 
@@ -23,12 +38,136 @@ impl LocalHistory {
         Self { root }
     }
 
+    pub fn default_location() -> Self {
+        Self::new(paths::data_dir().join("local-history-v1"))
+    }
+
+    /// The absolute source path is hashed to avoid filesystem name limits,
+    /// path traversal and collisions between projects with identical file names.
+    pub fn directory_for(&self, path: &Path) -> PathBuf {
+        let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
+        self.root.join(format!("{digest:x}"))
+    }
+
     pub fn revisions(&self, path: &Path) -> io::Result<Vec<Revision>> {
-        todo!()
+        let entries = match fs::read_dir(self.directory_for(path)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut revisions = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(timestamp) = name.to_str().and_then(|name| name.strip_suffix(".snapshot")) else {
+                continue;
+            };
+            let Ok(timestamp_nanos) = timestamp.parse::<u128>() else {
+                continue;
+            };
+            revisions.push(Revision { timestamp_nanos, path: entry.path() });
+        }
+        revisions.sort_unstable_by_key(|revision| revision.timestamp_nanos);
+        Ok(revisions)
     }
 
     pub fn record(&self, path: &Path, contents: &[u8], timestamp_nanos: u128) -> io::Result<()> {
-        todo!()
+        if !path.is_absolute() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "history requires an absolute path"));
+        }
+        // Opening a history snapshot in Zed must not recursively record it.
+        if path.starts_with(&self.root) {
+            return Ok(());
+        }
+        let directory = self.directory_for(path);
+        fs::create_dir_all(&directory)?;
+        // Keep a human-readable source path alongside the snapshots for recovery.
+        let source_path = directory.join("source-path");
+        if !source_path.exists() {
+            let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
+            temporary.write_all(path.to_string_lossy().as_bytes())?;
+            temporary.as_file().sync_all()?;
+            if let Err(error) = temporary.persist_noclobber(&source_path) {
+                if error.error.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(error.error);
+                }
+            }
+        }
+
+        loop {
+            let revisions = self.revisions(path)?;
+            let mut timestamp = timestamp_nanos;
+            if let Some(previous) = revisions.last() {
+                if previous.read()? == contents {
+                    return Ok(());
+                }
+                timestamp = timestamp.max(previous.timestamp_nanos.checked_add(1).ok_or_else(|| {
+                    io::Error::other("local history timestamp overflow")
+                })?);
+            }
+
+            let destination = directory.join(format!("{timestamp:039}.snapshot"));
+            let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
+            temporary.write_all(contents)?;
+            temporary.as_file().sync_all()?;
+            match temporary.persist_noclobber(&destination) {
+                Ok(_) => {
+                    // On Unix, also persist the directory entry.
+                    #[cfg(unix)]
+                    fs::File::open(&directory)?.sync_all()?;
+                    return Ok(());
+                }
+                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.error),
+            }
+        }
+    }
+}
+
+struct PendingRevision {
+    path: PathBuf,
+    snapshot: text::BufferSnapshot,
+    timestamp_nanos: u128,
+}
+
+/// One FIFO writer per local buffer store. Disk I/O and text materialization
+/// happen on the worker, never on the editor's UI thread.
+#[derive(Clone)]
+pub(crate) struct HistoryWriter {
+    sender: mpsc::Sender<PendingRevision>,
+}
+
+impl HistoryWriter {
+    pub(crate) fn new(history: LocalHistory) -> io::Result<Self> {
+        let (sender, receiver) = mpsc::channel::<PendingRevision>();
+        std::thread::Builder::new()
+            .name("local-history".into())
+            .spawn(move || {
+                while let Ok(revision) = receiver.recv() {
+                    let contents = revision.snapshot.text_with_line_endings();
+                    if let Err(error) = history.record(
+                        &revision.path,
+                        contents.as_bytes(),
+                        revision.timestamp_nanos,
+                    ) {
+                        log::error!("Failed to record local history: {error}");
+                    }
+                }
+            })?;
+        Ok(Self { sender })
+    }
+
+    pub(crate) fn record(&self, path: PathBuf, snapshot: text::BufferSnapshot) {
+        let timestamp_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        if self.sender.send(PendingRevision { path, snapshot, timestamp_nanos }).is_err() {
+            log::error!("Local history worker has stopped");
+        }
     }
 }
 
