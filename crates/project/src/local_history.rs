@@ -123,6 +123,13 @@ impl LocalHistory {
     }
 
     fn ensure_root(&self) -> io::Result<()> {
+        let existed = self.root.exists();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.root)?;
+        }
+        #[cfg(not(unix))]
         fs::create_dir_all(&self.root)?;
         if !fs::symlink_metadata(&self.root)?.is_dir() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid history root"));
@@ -131,6 +138,9 @@ impl LocalHistory {
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700))?;
+        }
+        if !existed && let Some(parent) = self.root.parent() {
+            Self::sync_directory(parent)?;
         }
         Ok(())
     }
@@ -149,6 +159,50 @@ impl LocalHistory {
         #[cfg(not(unix))]
         let _ = path;
         Ok(())
+    }
+
+    /// Persist the logical clock before publishing a revision. A crash may
+    /// leave a gap, but cannot reuse a committed revision's timestamp.
+    /// Must be called with the store's exclusive writer lock held.
+    fn reserve_timestamp(&self, requested: u128) -> io::Result<u128> {
+        let clock_path = self.root.join(".clock");
+        let previous = match fs::read_to_string(&clock_path) {
+            Ok(value) => value.trim().parse::<u128>().ok(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let previous = if let Some(previous) = previous {
+            Some(previous)
+        } else {
+            // Migrate old stores and rebuild the clock from immutable revisions.
+            let mut last = None::<u128>;
+            for bucket in fs::read_dir(&self.root)? {
+                let bucket = bucket?;
+                if !bucket.file_type()?.is_dir() { continue; }
+                for entry in fs::read_dir(bucket.path())? {
+                    let entry = entry?;
+                    if !entry.file_type()?.is_file() { continue; }
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else { continue; };
+                    let Some(stem) = name.strip_suffix(".snapshot").or_else(|| name.strip_suffix(".deleted")) else { continue; };
+                    let timestamp = stem.split_once('-').map_or(stem, |(timestamp, _)| timestamp);
+                    if let Ok(timestamp) = timestamp.parse::<u128>() {
+                        last = Some(last.map_or(timestamp, |last| last.max(timestamp)));
+                    }
+                }
+            }
+            last
+        };
+        let timestamp = match previous {
+            Some(previous) => requested.max(previous.checked_add(1).ok_or_else(|| io::Error::other("local history clock overflow"))?),
+            None => requested,
+        };
+        let mut temporary = tempfile::NamedTempFile::new_in(&self.root)?;
+        write!(temporary, "{timestamp}")?;
+        temporary.as_file().sync_all()?;
+        temporary.persist(&clock_path).map_err(|error| error.error)?;
+        Self::sync_directory(&self.root)?;
+        Ok(timestamp)
     }
 
     pub fn record(&self, path: &Path, contents: &[u8], timestamp_nanos: u128) -> io::Result<()> {
@@ -172,18 +226,22 @@ impl LocalHistory {
         if contents.is_none() && !directory.exists() {
             return Ok(());
         }
+        let new_bucket = !directory.exists();
         fs::create_dir_all(&directory)?;
+        if !fs::symlink_metadata(&directory)?.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid history bucket"));
+        }
         let source_path = directory.join("source-path");
         if !source_path.exists() {
             let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
             temporary.write_all(source.as_bytes())?;
             temporary.as_file().sync_all()?;
             temporary.persist_noclobber(&source_path).map_err(|error| error.error)?;
+            Self::sync_directory(&directory)?;
         } else if fs::read(&source_path)? != source.as_bytes() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "history source path mismatch"));
         }
-        Self::sync_directory(&directory)?;
-        Self::sync_directory(&self.root)?;
+        if new_bucket { Self::sync_directory(&self.root)?; }
 
         let revisions = self.revisions(path)?;
         let mut timestamp = timestamp_nanos;
@@ -199,6 +257,7 @@ impl LocalHistory {
         } else if contents.is_none() {
             return Ok(());
         }
+        let timestamp = self.reserve_timestamp(timestamp)?;
         let bytes = contents.unwrap_or_default();
         let digest = Sha256::digest(bytes);
         let extension = if contents.is_some() { "snapshot" } else { "deleted" };
