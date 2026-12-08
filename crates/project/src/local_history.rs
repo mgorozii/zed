@@ -317,4 +317,110 @@ mod tests {
         let history = LocalHistory::new(invalid_root);
         assert!(history.record(&file("a"), b"A", 1).is_err());
     }
+    #[test]
+    fn directory_timeline_and_point_in_time_include_nested_files_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let a = file("src/a.rs");
+        let b = file("src/nested/b.rs");
+        let outside = file("src-other/c.rs");
+        history.record(&a, b"a1", 10).unwrap();
+        history.record(&b, b"b1", 20).unwrap();
+        history.record(&outside, b"outside", 25).unwrap();
+        history.record(&a, b"a2", 30).unwrap();
+        history.record_deleted(&b, 40).unwrap();
+        let scope = file("src");
+        let timeline = history.timeline(&scope).unwrap();
+        assert_eq!(timeline.iter().map(|e| e.revision.timestamp_nanos).collect::<Vec<_>>(), vec![40, 30, 20, 10]);
+        let at = history.state_at(&scope, 25).unwrap();
+        assert_eq!(at.len(), 2);
+        assert_eq!(at[&a].read().unwrap(), b"a1");
+        assert_eq!(at[&b].read().unwrap(), b"b1");
+        let at = history.state_at(&scope, 40).unwrap();
+        assert_eq!(at.len(), 1);
+        assert_eq!(at[&a].read().unwrap(), b"a2");
+        assert!(history.state_at(&scope, 9).unwrap().is_empty());
+    }
+
+    #[test]
+    fn deletion_is_distinct_from_empty_and_recreation() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let path = file("a");
+        history.record(&path, b"", 1).unwrap();
+        history.record_deleted(&path, 2).unwrap();
+        history.record_deleted(&path, 3).unwrap();
+        history.record(&path, b"", 4).unwrap();
+        let revisions = history.revisions(&path).unwrap();
+        assert_eq!(revisions.len(), 3);
+        assert!(!revisions[0].is_deleted());
+        assert!(revisions[1].is_deleted());
+        assert!(revisions[1].read().is_err());
+        assert_eq!(revisions[2].read().unwrap(), b"");
+    }
+
+    #[test]
+    fn detects_corrupted_snapshot_before_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let path = file("a");
+        history.record(&path, b"original", 1).unwrap();
+        let revision = history.revisions(&path).unwrap().pop().unwrap();
+        fs::write(revision.path(), b"corrupted").unwrap();
+        assert_eq!(revision.read().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(history.record(&path, b"next", 2).is_err());
+        assert!(history.export_at(&path, 1, directory.path()).is_err());
+    }
+
+    #[test]
+    fn exports_point_in_time_without_mutating_sources() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().join("history"));
+        let scope = directory.path().join("project");
+        fs::create_dir_all(scope.join("nested")).unwrap();
+        let a = scope.join("a");
+        let b = scope.join("nested/b");
+        fs::write(&a, b"live").unwrap();
+        history.record(&a, b"old", 1).unwrap();
+        history.record(&b, b"deleted now", 2).unwrap();
+        history.record_deleted(&b, 3).unwrap();
+        let export = history.export_at(&scope, 2, directory.path()).unwrap();
+        assert_eq!(fs::read(export.join("a")).unwrap(), b"old");
+        assert_eq!(fs::read(export.join("nested/b")).unwrap(), b"deleted now");
+        assert_eq!(fs::read(&a).unwrap(), b"live");
+        let export = history.export_at(&scope, 3, directory.path()).unwrap();
+        assert!(!export.join("nested/b").exists());
+    }
+
+    #[test]
+    fn concurrent_writers_preserve_every_distinct_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let path = file("a");
+        std::thread::scope(|scope| {
+            for i in 0..12 {
+                let history = &history;
+                let path = &path;
+                scope.spawn(move || history.record(path, &[i], 1).unwrap());
+            }
+        });
+        let revisions = history.revisions(&path).unwrap();
+        assert_eq!(revisions.len(), 12);
+        let mut bytes = revisions.iter().map(|r| r.read().unwrap()[0]).collect::<Vec<_>>();
+        bytes.sort();
+        assert_eq!(bytes, (0..12).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn legacy_snapshots_are_still_visible() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let path = file("a");
+        let bucket = history.directory_for(&path);
+        fs::create_dir_all(&bucket).unwrap();
+        fs::write(bucket.join("source-path"), path.to_str().unwrap()).unwrap();
+        fs::write(bucket.join("000000000000000000000000000000000000001.snapshot"), b"legacy").unwrap();
+        assert_eq!(history.timeline(&path).unwrap()[0].revision.read().unwrap(), b"legacy");
+    }
+
 }
