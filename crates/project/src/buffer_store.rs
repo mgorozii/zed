@@ -1,5 +1,6 @@
 use crate::{
     ProjectPath,
+    local_history::{HistoryWriter, LocalHistory},
     lsp_store::OpenLspBufferHandle,
     worktree_store::{WorktreeStore, WorktreeStoreEvent},
 };
@@ -77,6 +78,7 @@ struct RemoteBufferStore {
 }
 
 struct LocalBufferStore {
+    local_history: Option<HistoryWriter>,
     local_buffer_ids_by_entry_id: HashMap<ProjectEntryId, BufferId>,
     worktree_store: Entity<WorktreeStore>,
     _subscription: Subscription,
@@ -844,8 +846,14 @@ impl BufferStore {
 
     /// Creates a buffer store, optionally retaining its buffers.
     pub fn local(worktree_store: Entity<WorktreeStore>, cx: &mut Context<Self>) -> Self {
+        let local_history = worktree_store
+            .read(cx)
+            .fs()
+            .filter(|fs| !fs.is_fake())
+            .and_then(|_| HistoryWriter::new(LocalHistory::default_location()).log_err());
         Self {
             state: BufferStoreState::Local(LocalBufferStore {
+                local_history,
                 local_buffer_ids_by_entry_id: Default::default(),
                 worktree_store: worktree_store.clone(),
                 _subscription: cx.subscribe(&worktree_store, |this, _, event, cx| {
@@ -1080,6 +1088,23 @@ impl BufferStore {
             self.path_to_buffer_id.insert(path, remote_id);
         }
 
+        if let BufferStoreState::Local(local) = &self.state
+            && let Some(history) = local.local_history.clone()
+        {
+            buffer_entity.update(cx, move |buffer, cx| {
+                // Preview branches are not real edits to the underlying file.
+                if buffer.base_buffer().is_none() {
+                    buffer.set_revision_observer(
+                        move |buffer, cx| {
+                            if let Some(file) = buffer.file().and_then(|file| file.as_local()) {
+                                history.record(file.abs_path(cx), buffer.text_snapshot());
+                            }
+                        },
+                        cx,
+                    );
+                }
+            });
+        }
         cx.subscribe(&buffer_entity, Self::on_buffer_event).detach();
         cx.emit(BufferStoreEvent::BufferAdded(buffer_entity));
         Ok(())
