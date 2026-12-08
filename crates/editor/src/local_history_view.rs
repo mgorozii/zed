@@ -2,11 +2,11 @@
 
 use crate::Editor;
 use gpui::{
-    App, AppContext as _, ClipboardItem, Context, Entity, Render, Task, TaskExt as _,
+    App, AppContext as _, ClipboardItem, Context, Entity, Render, PromptLevel, TaskExt as _,
     Window, WindowOptions, TitlebarOptions, PathPromptOptions, div, prelude::*,
 };
 use language::{Buffer, Capability};
-use project::{Project, ProjectPath, local_history::{LocalHistory, TimelineEntry}};
+use project::{Project, ProjectPath, local_history::{LocalHistory, TimelineEntry, read_live_file, restore_fragment}};
 use std::{path::PathBuf, sync::Arc, ops::Range};
 use ui::{Button, Label, prelude::*};
 
@@ -33,6 +33,7 @@ struct Preview {
     entry: TimelineEntry,
     historical: String,
     current: String,
+    disk: Option<Vec<u8>>,
     edits: Vec<(Range<usize>, Arc<str>)>,
 }
 
@@ -48,7 +49,6 @@ struct HistoryView {
     show_diff: bool,
     status: String,
     busy: bool,
-    _task: Option<Task<()>>,
 }
 
 impl HistoryView {
@@ -65,7 +65,6 @@ impl HistoryView {
             show_diff: false,
             status: String::new(),
             busy: false,
-            _task: None,
         };
         this.refresh(window, cx);
         this
@@ -89,7 +88,7 @@ impl HistoryView {
         self.busy = true;
         self.status = "Loading history…".into();
         let scope = self.scope.clone();
-        self._task = Some(cx.spawn_in(window, async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = async {
                 LocalHistory::flush_pending().await?;
                 cx.background_spawn(async move { LocalHistory::default_location().timeline(&scope) }).await
@@ -110,7 +109,7 @@ impl HistoryView {
                 }
                 cx.notify();
             }).ok();
-        }));
+        }).detach();
         cx.notify();
     }
 
@@ -127,20 +126,17 @@ impl HistoryView {
             let path = ProjectPath { worktree_id: worktree.read(cx).id(), path };
             self.project.read(cx).get_open_buffer(&path, cx)
         }).map(|buffer| buffer.read(cx).text());
-        self._task = Some(cx.spawn_in(window, async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = cx.background_spawn(async move {
                 let historical = if entry.revision.is_deleted() {
                     String::new()
                 } else {
                     String::from_utf8(entry.revision.read()?)?
                 };
+                let disk = read_live_file(&source)?;
                 let current = match open_text {
                     Some(text) => text,
-                    None => match std::fs::read(&source) {
-                        Ok(bytes) => String::from_utf8(bytes)?,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-                        Err(error) => return Err(anyhow::Error::from(error)),
-                    },
+                    None => String::from_utf8(disk.clone().unwrap_or_default())?,
                 };
                 let mut historical = historical;
                 let mut current = current;
@@ -148,7 +144,7 @@ impl HistoryView {
                 text::LineEnding::normalize(&mut current);
                 let edits = language::text_diff(&current, &historical);
                 let diff = language::unified_diff(&historical, &current);
-                Ok::<_, anyhow::Error>((Preview { entry, historical, current, edits }, diff))
+                Ok::<_, anyhow::Error>((Preview { entry, historical, current, disk, edits }, diff))
             }).await;
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
@@ -164,7 +160,7 @@ impl HistoryView {
                 }
                 cx.notify();
             }).ok();
-        }));
+        }).detach();
         cx.notify();
     }
 
@@ -179,7 +175,7 @@ impl HistoryView {
         });
         self.busy = true;
         self.status = "Choose export location…".into();
-        self._task = Some(cx.spawn_in(window, async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = async {
                 let Some(parent) = picker.await??.and_then(|paths| paths.into_iter().next()) else {
                     return Ok::<_, anyhow::Error>(None);
@@ -202,7 +198,7 @@ impl HistoryView {
                 }
                 cx.notify();
             }).ok();
-        }));
+        }).detach();
         cx.notify();
     }
 
@@ -214,11 +210,17 @@ impl HistoryView {
         if preview.entry.revision.is_deleted() { return; }
         let source = preview.entry.source.clone();
         let expected = preview.current.clone();
+        let expected_disk = preview.disk.clone();
         let replacement = if let Some(index) = fragment {
             let Some((range, replacement)) = preview.edits.get(index) else { return };
-            let mut text = expected.clone();
-            text.replace_range(range.clone(), replacement);
-            text
+            match restore_fragment(&expected, &expected, range.clone(), replacement) {
+                Ok(text) => text,
+                Err(error) => {
+                    self.status = format!("Invalid recovery fragment: {error}");
+                    cx.notify();
+                    return;
+                }
+            }
         } else {
             preview.historical.clone()
         };
@@ -227,14 +229,28 @@ impl HistoryView {
             cx.notify();
             return;
         };
+        if worktree.read(cx).entry_for_path(&path).is_some_and(|entry| entry.is_external || entry.is_private) {
+            self.status = "Recovery is disabled for external or private files".into();
+            cx.notify();
+            return;
+        }
         let project_path = ProjectPath { worktree_id: worktree.read(cx).id(), path };
         let project = self.project.clone();
-        let open = project.update(cx, |project, cx| project.open_buffer(project_path, cx));
+        let confirmation = window.prompt(
+            PromptLevel::Info,
+            &format!("Restore historical changes to {}?", source.display()),
+            Some("The live file and unsaved editor contents will be checkpointed before saving the restored version."),
+            &["Restore", "Cancel"],
+            cx,
+        );
         self.busy = true;
         self.status = "Checkpointing current file before recovery…".into();
-        self._task = Some(cx.spawn_in(window, async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = async {
-                let buffer = open.await?;
+                if confirmation.await != Ok(0) {
+                    return Ok::<_, anyhow::Error>(false);
+                }
+                let buffer = project.update(cx, |project, cx| project.open_buffer(project_path, cx)).await?;
                 let (version, current, current_bytes, writable) = buffer.read_with(cx, |buffer, _| {
                     (buffer.version(), buffer.text(), buffer.text_snapshot().text_with_line_endings(), buffer.capability() == Capability::ReadWrite)
                 });
@@ -244,12 +260,18 @@ impl HistoryView {
                 cx.background_spawn(async move {
                     let history = LocalHistory::default_location();
                     // Preserve the on-disk state as well as an unsaved live buffer.
-                    match std::fs::read(&source) {
-                        Ok(bytes) => history.checkpoint(&source, &bytes)?,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-                        Err(error) => return Err(error),
+                    let disk = read_live_file(&source)?;
+                    if disk != expected_disk {
+                        return Err(std::io::Error::other("File changed on disk since preview"));
                     }
-                    history.checkpoint(&source, current_bytes.as_bytes())
+                    if let Some(bytes) = &disk {
+                        history.checkpoint(&source, bytes)?;
+                    }
+                    history.checkpoint(&source, current_bytes.as_bytes())?;
+                    if read_live_file(&source)? != disk {
+                        return Err(std::io::Error::other("File changed on disk during checkpoint"));
+                    }
+                    Ok(())
                 }).await?;
                 buffer.update(cx, |buffer, cx| {
                     anyhow::ensure!(buffer.version() == version && buffer.capability() == Capability::ReadWrite, "File changed during checkpoint");
@@ -260,17 +282,18 @@ impl HistoryView {
                 })?;
                 project.update(cx, |project, cx| project.save_buffer(buffer, cx)).await?;
                 LocalHistory::flush_pending().await?;
-                Ok::<_, anyhow::Error>(())
+                Ok::<_, anyhow::Error>(true)
             }.await;
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
-                    Ok(()) => this.refresh(window, cx),
+                    Ok(true) => this.refresh(window, cx),
+                    Ok(false) => this.status = "Recovery canceled".into(),
                     Err(error) => this.status = format!("Recovery did not complete: {error}"),
                 }
                 cx.notify();
             }).ok();
-        }));
+        }).detach();
         cx.notify();
     }
 }
