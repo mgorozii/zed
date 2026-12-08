@@ -391,6 +391,8 @@ actions!(
         CollapseAllEntries,
         /// Expands all entries in the project tree.
         ExpandAllEntries,
+        /// Opens Local History for the selected file or directory.
+        ShowLocalHistory,
         /// Creates a new directory.
         NewDirectory,
         /// Creates a new file.
@@ -1215,6 +1217,7 @@ impl ProjectPanel {
                             })
                             .when(is_local, |menu| {
                                 menu.action("Open in Default App", Box::new(OpenWithSystem))
+                                    .action("Local History: Show History", Box::new(ShowLocalHistory))
                             })
                             .when(self.quick_look_entry(window, cx).is_some(), |menu| {
                                 menu.action("Quick Look", Box::new(QuickLook))
@@ -4130,6 +4133,20 @@ impl ProjectPanel {
             path: entry.path.clone(),
         };
         Some((project_path, entry_file_name(entry, worktree.root_name())))
+    }
+
+    fn show_local_history(
+        &mut self,
+        _: &ShowLocalHistory,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((worktree, entry)) = self.selected_sub_entry(cx)
+            && worktree.read(cx).is_local()
+        {
+            let path = worktree.read(cx).absolutize(&entry.path);
+            editor::local_history_view::open(path, self.project.clone(), cx);
+        }
     }
 
     fn reveal_in_finder(
@@ -7769,6 +7786,7 @@ impl Render for ProjectPanel {
                     project.is_local() || project.is_via_wsl_with_host_interop(cx),
                     |el| {
                         el.on_action(cx.listener(Self::reveal_in_finder))
+                            .on_action(cx.listener(Self::show_local_history))
                             .on_action(cx.listener(Self::open_system))
                             .on_action(cx.listener(Self::open_in_terminal))
                     },
