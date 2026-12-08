@@ -6,7 +6,7 @@ use gpui::{
     Window, WindowOptions, TitlebarOptions, PathPromptOptions, div, prelude::*,
 };
 use language::{Buffer, Capability};
-use project::{Project, ProjectPath, local_history::{LocalHistory, TimelineEntry, read_live_file, restore_fragment}};
+use project::{Project, ProjectPath, local_history::{LocalHistory, TimelineEntry, read_live_file, restore_fragment, validate_recovery_target}};
 use std::{path::PathBuf, sync::Arc, ops::Range};
 use ui::{Button, Label, prelude::*};
 
@@ -35,6 +35,16 @@ struct Preview {
     current: String,
     disk: Option<Vec<u8>>,
     edits: Vec<(Range<usize>, Arc<str>)>,
+}
+
+struct PreparedFile {
+    source: PathBuf,
+    worktree_root: PathBuf,
+    buffer: Entity<Buffer>,
+    version: clock::Global,
+    current: String,
+    disk: Option<Vec<u8>>,
+    historical: String,
 }
 
 struct HistoryView {
@@ -202,6 +212,136 @@ impl HistoryView {
         cx.notify();
     }
 
+    /// Recover all known files at the selected point in time. Keep paths whose
+    /// history is absent/unknown, and checkpoint every affected file before
+    /// any writes. Export remains available for an isolated exact tracked tree.
+    fn restore_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy { return; }
+        let Some(entry) = self.selected.and_then(|index| self.entries.get(index)) else { return };
+        let timestamp = entry.revision.timestamp_nanos;
+        let scope = self.scope.clone();
+        let project = self.project.clone();
+        self.busy = true;
+        self.status = "Preparing recovery plan…".into();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = async {
+                LocalHistory::flush_pending().await?;
+                let targets = cx.background_spawn(async move {
+                    let states = LocalHistory::default_location().state_at(&scope, timestamp)?;
+                    states.into_iter().map(|(source, revision)| {
+                        let mut historical = String::from_utf8(revision.read()?).map_err(|_| {
+                            anyhow::anyhow!("{} is not UTF-8; use export to recover its bytes", source.display())
+                        })?;
+                        text::LineEnding::normalize(&mut historical);
+                        Ok::<_, anyhow::Error>((source, historical))
+                    }).collect::<anyhow::Result<Vec<_>>>()
+                }).await?;
+                if targets.is_empty() { return Ok::<_, anyhow::Error>(Some(0)); }
+                let confirm = cx.prompt(
+                    PromptLevel::Info,
+                    &format!("Recover {} historical files into the project?", targets.len()),
+                    Some("Every affected file will be checkpointed first. Newer and unknown files are kept. This is a multi-file operation and may stop partway if a write fails."),
+                    &["Recover", "Cancel"],
+                );
+                if confirm.await != Ok(0) { return Ok(None); }
+
+                let mut prepared = Vec::new();
+                for (source, historical) in targets {
+                    let (project_path, worktree_root) = project.read_with(cx, |project, cx| {
+                        let (worktree, path) = project.find_worktree(&source, cx)
+                            .ok_or_else(|| anyhow::anyhow!("{} is outside the project", source.display()))?;
+                        let worktree = worktree.read(cx);
+                        anyhow::ensure!(worktree.is_local(), "Remote recovery is unsupported");
+                        anyhow::ensure!(!worktree.entry_for_path(&path).is_some_and(|entry| entry.is_external || entry.is_private), "Private or external file: {}", source.display());
+                        Ok::<_, anyhow::Error>((ProjectPath { worktree_id: worktree.id(), path }, worktree.abs_path().to_path_buf()))
+                    })?;
+                    let disk = cx.background_spawn({
+                        let source = source.clone();
+                        let root = worktree_root.clone();
+                        async move {
+                            validate_recovery_target(&root, &source)?;
+                            read_live_file(&source)
+                        }
+                    }).await?;
+                    let buffer = project.update(cx, |project, cx| project.open_buffer(project_path, cx)).await?;
+                    let (version, current, writable) = buffer.read_with(cx, |buffer, _| {
+                        (buffer.version(), buffer.text(), buffer.capability() == Capability::ReadWrite)
+                    });
+                    anyhow::ensure!(writable, "Read-only file: {}", source.display());
+                    if current != historical || disk.is_none() {
+                        prepared.push(PreparedFile { source, worktree_root, buffer, version, current, disk, historical });
+                    }
+                }
+                LocalHistory::flush_pending().await?;
+                // Checkpoint every affected file before changing any of them.
+                let checkpoints = prepared.iter().map(|file| {
+                    let live = file.buffer.read_with(cx, |buffer, _| buffer.text_snapshot().text_with_line_endings());
+                    (file.source.clone(), file.worktree_root.clone(), file.disk.clone(), live)
+                }).collect::<Vec<_>>();
+                cx.background_spawn(async move {
+                    let history = LocalHistory::default_location();
+                    for (source, root, disk, live) in checkpoints {
+                        validate_recovery_target(&root, &source)?;
+                        if read_live_file(&source)? != disk {
+                            return Err(std::io::Error::other(format!("{} changed during planning", source.display())));
+                        }
+                        if let Some(bytes) = disk { history.checkpoint(&source, &bytes)?; }
+                        history.checkpoint(&source, live.as_bytes())?;
+                    }
+                    Ok(())
+                }).await?;
+                for file in &prepared {
+                    let unchanged = file.buffer.read_with(cx, |buffer, _| buffer.version() == file.version && buffer.text() == file.current && buffer.capability() == Capability::ReadWrite);
+                    anyhow::ensure!(unchanged, "{} changed during planning", file.source.display());
+                }
+                let mut restored = 0;
+                for file in prepared {
+                    let result = async {
+                        cx.background_spawn({
+                            let source = file.source.clone();
+                            let root = file.worktree_root.clone();
+                            let disk = file.disk.clone();
+                            async move {
+                                validate_recovery_target(&root, &source)?;
+                                if read_live_file(&source)? != disk {
+                                    return Err(std::io::Error::other("File changed on disk"));
+                                }
+                                Ok(())
+                            }
+                        }).await?;
+                        file.buffer.update(cx, |buffer, cx| {
+                            anyhow::ensure!(buffer.version() == file.version && buffer.capability() == Capability::ReadWrite, "File changed during recovery");
+                            let current_path = buffer.file().and_then(|file| file.as_local()).map(|file| file.abs_path(cx));
+                            anyhow::ensure!(current_path.as_ref() == Some(&file.source), "File was moved during recovery");
+                            buffer.finalize_last_transaction();
+                            buffer.set_text(file.historical, cx);
+                            buffer.finalize_last_transaction();
+                            Ok::<_, anyhow::Error>(())
+                        })?;
+                        project.update(cx, |project, cx| project.save_buffer(file.buffer, cx)).await?;
+                        Ok::<_, anyhow::Error>(())
+                    }.await;
+                    if let Err(error) = result {
+                        return Err(anyhow::anyhow!("Recovery stopped after {restored} files: {error}. Checkpoints were saved before writes."));
+                    }
+                    restored += 1;
+                }
+                LocalHistory::flush_pending().await?;
+                Ok(Some(restored))
+            }.await;
+            this.update_in(cx, |this, _, cx| {
+                this.busy = false;
+                this.status = match result {
+                    Ok(Some(count)) => format!("Recovered {count} files. Newer files were kept; refresh to see new revisions."),
+                    Ok(None) => "Recovery canceled".into(),
+                    Err(error) => format!("Recovery did not complete: {error}"),
+                };
+                cx.notify();
+            }).ok();
+        }).detach();
+        cx.notify();
+    }
+
     /// Restore a file or one diff fragment through Zed's actual project buffer.
     /// The displayed current version is a precondition; never apply to a stale diff.
     fn restore(&mut self, fragment: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -234,6 +374,7 @@ impl HistoryView {
             cx.notify();
             return;
         }
+        let worktree_root = worktree.read(cx).abs_path().to_path_buf();
         let project_path = ProjectPath { worktree_id: worktree.read(cx).id(), path };
         let project = self.project.clone();
         let confirmation = window.prompt(
@@ -250,6 +391,11 @@ impl HistoryView {
                 if confirmation.await != Ok(0) {
                     return Ok::<_, anyhow::Error>(false);
                 }
+                cx.background_spawn({
+                    let source = source.clone();
+                    let root = worktree_root.clone();
+                    async move { validate_recovery_target(&root, &source) }
+                }).await?;
                 let buffer = project.update(cx, |project, cx| project.open_buffer(project_path, cx)).await?;
                 let (version, current, current_bytes, writable) = buffer.read_with(cx, |buffer, _| {
                     (buffer.version(), buffer.text(), buffer.text_snapshot().text_with_line_endings(), buffer.capability() == Capability::ReadWrite)
@@ -257,7 +403,10 @@ impl HistoryView {
                 anyhow::ensure!(writable, "File is read-only");
                 anyhow::ensure!(current == expected, "File changed since preview; refresh and try again");
                 LocalHistory::flush_pending().await?;
+                let source_for_checkpoint = source.clone();
                 cx.background_spawn(async move {
+                    let source = source_for_checkpoint;
+                    validate_recovery_target(&worktree_root, &source)?;
                     let history = LocalHistory::default_location();
                     // Preserve the on-disk state as well as an unsaved live buffer.
                     let disk = read_live_file(&source)?;
@@ -275,6 +424,8 @@ impl HistoryView {
                 }).await?;
                 buffer.update(cx, |buffer, cx| {
                     anyhow::ensure!(buffer.version() == version && buffer.capability() == Capability::ReadWrite, "File changed during checkpoint");
+                    let current_path = buffer.file().and_then(|file| file.as_local()).map(|file| file.abs_path(cx));
+                    anyhow::ensure!(current_path.as_ref() == Some(&source), "File moved during checkpoint");
                     buffer.finalize_last_transaction();
                     buffer.set_text(replacement, cx);
                     buffer.finalize_last_transaction();
@@ -311,6 +462,7 @@ impl Render for HistoryView {
                 .child(Label::new(format!("Local History · {}", self.scope.display())))
                 .child(Button::new("refresh", "Refresh").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))))
                 .child(Button::new("export", "Recover point in time to folder…").disabled(self.busy || selected.is_none()).on_click(cx.listener(|this, _, window, cx| this.export(window, cx))))
+                .child(Button::new("restore-scope", "Recover tracked files here…").disabled(self.busy || selected.is_none()).on_click(cx.listener(|this, _, window, cx| this.restore_scope(window, cx))))
                 .child(Button::new("revert", "Restore selected file").disabled(!can_restore).on_click(cx.listener(|this, _, window, cx| this.restore(None, window, cx)))))
             .child(h_flex().flex_1().min_h_0().overflow_hidden()
                 .child(v_flex().w(gpui::px(330.)).h_full().border_r_1().border_color(border)
