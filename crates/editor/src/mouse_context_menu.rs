@@ -2,6 +2,7 @@ use crate::{
     Copy, CopyAndTrim, CopyPermalinkToLine, Cut, DisplayPoint, DisplaySnapshot, Editor,
     EvaluateSelectedText, FindAllReferences, GoToDeclaration, GoToDefinition, GoToImplementation,
     GoToTypeDefinition, Paste, Rename, RevealInFileManager, RunToCursor, SelectMode,
+    ShowLocalHistory,
     SelectionEffects, SelectionExt, ToDisplayPoint, ToggleCodeActions,
     actions::{Format, FormatSelections},
     selections_collection::SelectionsCollection,
@@ -304,6 +305,11 @@ pub fn deploy_context_menu(
                     !has_reveal_target,
                     ui::utils::reveal_in_file_manager_label(false),
                     Box::new(RevealInFileManager),
+                )
+                .action_disabled_when(
+                    !has_reveal_target,
+                    "Local History: Show History",
+                    Box::new(ShowLocalHistory),
                 )
                 .when(is_markdown, |builder| {
                     builder.action("Open Markdown Preview", Box::new(OpenMarkdownPreview))
