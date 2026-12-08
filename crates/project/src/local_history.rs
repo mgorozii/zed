@@ -34,6 +34,13 @@ pub struct TimelineEntry {
 }
 
 impl Revision {
+    pub fn timestamp_label(&self) -> String {
+        i128::try_from(self.timestamp_nanos).ok()
+            .and_then(|timestamp| time::OffsetDateTime::from_unix_timestamp_nanos(timestamp).ok())
+            .map(|timestamp| timestamp.to_string())
+            .unwrap_or_else(|| self.timestamp_nanos.to_string())
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -63,6 +70,16 @@ impl LocalHistory {
 
     pub fn default_location() -> Self {
         Self::new(paths::data_dir().join("local-history-v1"))
+    }
+
+    pub async fn flush_pending() -> io::Result<()> {
+        HistoryWriter::shared()?.flush().await
+    }
+
+    /// Checkpoint live contents before a user-requested rollback.
+    pub fn checkpoint(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        self.record(path, contents, timestamp)
     }
 
     /// The absolute source path is hashed to avoid filesystem name limits,
