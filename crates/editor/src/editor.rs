@@ -73,6 +73,7 @@ mod edit_prediction;
 mod input;
 mod markdown_actions;
 mod navigation;
+pub mod local_history_view;
 mod rewrap;
 mod selection;
 
@@ -9091,6 +9092,19 @@ impl Editor {
             .read(cx)
             .file()
             .and_then(|f| f.as_local())
+    }
+
+    fn show_local_history(
+        &mut self,
+        _: &ShowLocalHistory,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.project().cloned() else { return };
+        let Some(path) = self.active_buffer(cx).and_then(|buffer| {
+            buffer.read(cx).file()?.as_local().map(|file| file.abs_path(cx))
+        }) else { return };
+        local_history_view::open(path, project, cx);
     }
 
     fn reveal_local_history(
