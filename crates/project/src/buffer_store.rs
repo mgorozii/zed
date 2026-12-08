@@ -79,6 +79,7 @@ struct RemoteBufferStore {
 
 struct LocalBufferStore {
     local_history: Option<HistoryWriter>,
+    _history_quit_subscription: Option<Subscription>,
     local_buffer_ids_by_entry_id: HashMap<ProjectEntryId, BufferId>,
     worktree_store: Entity<WorktreeStore>,
     _subscription: Subscription,
@@ -851,9 +852,18 @@ impl BufferStore {
             .fs()
             .filter(|fs| !fs.is_fake())
             .and_then(|_| HistoryWriter::new(LocalHistory::default_location()).log_err());
+        let history_quit_subscription = local_history.clone().map(|history| {
+            cx.on_app_quit(move |_, _| {
+                let history = history.clone();
+                async move {
+                    history.flush().await.log_err();
+                }
+            })
+        });
         Self {
             state: BufferStoreState::Local(LocalBufferStore {
                 local_history,
+                _history_quit_subscription: history_quit_subscription,
                 local_buffer_ids_by_entry_id: Default::default(),
                 worktree_store: worktree_store.clone(),
                 _subscription: cx.subscribe(&worktree_store, |this, _, event, cx| {
