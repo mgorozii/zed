@@ -24,6 +24,51 @@ We currently support:
 
 This setting can also be changed via the command palette through the {#action zed::ToggleBaseKeymapSelector} action.
 
+### Quickly switching between editor keymaps
+
+Use the following actions from the command palette or bind them to your own shortcuts:
+
+- `zed::UseZedKeymap`
+- `zed::UseJetBrainsKeymap` (IntelliJ IDEA)
+- `zed::UseVSCodeKeymap`
+- `zed::CycleEditorKeymap` (Zed → JetBrains → VS Code → Zed)
+
+These actions update your user `settings.json` and reload the keymap without a restart.
+If another base keymap is active, cycling starts with Zed. Your existing `keymap.json`
+overrides are retained and continue to take precedence in every profile. No new default
+shortcuts are reserved for these actions, so you can select combinations that do not
+conflict with your workflow. For example:
+
+```json [keymap]
+[
+  {
+    "bindings": {
+      "secondary-alt-shift-1": "zed::UseZedKeymap",
+      "secondary-alt-shift-2": "zed::UseJetBrainsKeymap",
+      "secondary-alt-shift-3": "zed::UseVSCodeKeymap",
+      "secondary-alt-shift-k": "zed::CycleEditorKeymap"
+    }
+  }
+]
+```
+
+The JetBrains and VS Code profiles are overlays on the native Zed keymap, not
+complete implementations of those IDEs. Actions that have no equivalent in Zed
+(e.g. some language-specific refactorings, inspections, and plugin commands)
+are not reproduced. Zed-only shortcuts remain available unless explicitly
+overridden by the selected profile.
+
+Shortcut references for checking and extending these overlays:
+
+- IntelliJ IDEA: [macOS](https://www.jetbrains.com/help/idea/reference-keymap-mac-default.html),
+  [Windows/Linux](https://www.jetbrains.com/help/idea/reference-keymap-win-default.html).
+  The full active list is available in Settings → Keymap; it depends on plugins and
+  the inherited keymap.
+- VS Code: [default shortcuts reference](https://code.visualstudio.com/docs/reference/default-keybindings)
+  and the command `Preferences: Open Default Keyboard Shortcuts (JSON)` for the
+  full platform-specific default bindings including their context conditions.
+- Zed: the `assets/keymaps/default-*.json` files linked below.
+
 You can also enable `vim_mode` or `helix_mode`, which add modal bindings.
 For more information, see the documentation for [Vim mode](./vim.md) and [Helix mode](./helix.md).
 
