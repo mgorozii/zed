@@ -9093,6 +9093,22 @@ impl Editor {
             .and_then(|f| f.as_local())
     }
 
+    fn reveal_local_history(
+        &mut self,
+        _: &RevealLocalHistory,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.active_buffer(cx).and_then(|buffer| {
+            buffer.read(cx).file()?.as_local().map(|file| file.abs_path(cx))
+        }) else {
+            cx.propagate();
+            return;
+        };
+        let directory = project::local_history::LocalHistory::default_location().directory_for(&path);
+        cx.reveal_path(&directory);
+    }
+
     fn reveal_in_finder(
         &mut self,
         _: &RevealInFileManager,
