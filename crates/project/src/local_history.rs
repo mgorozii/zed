@@ -276,6 +276,27 @@ impl LocalHistory {
     }
 }
 
+/// Apply one selected historical edit only if the preview still matches.
+pub fn restore_fragment(
+    expected: &str,
+    current: &str,
+    range: std::ops::Range<usize>,
+    replacement: &str,
+) -> io::Result<String> {
+    if expected != current {
+        return Err(io::Error::other("file changed since preview"));
+    }
+    if range.start > range.end
+        || !current.is_char_boundary(range.start)
+        || !current.is_char_boundary(range.end)
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid fragment range"));
+    }
+    let mut result = current.to_owned();
+    result.replace_range(range, replacement);
+    Ok(result)
+}
+
 struct PendingRevision {
     path: PathBuf,
     snapshot: text::BufferSnapshot,
