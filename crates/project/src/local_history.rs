@@ -335,6 +335,30 @@ impl LocalHistory {
     }
 }
 
+/// Check scope membership and reject symbolic links below the worktree root.
+/// The caller must recheck immediately before a destructive operation.
+pub fn validate_recovery_target(root: &Path, target: &Path) -> io::Result<()> {
+    let relative = target.strip_prefix(root).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "recovery target is outside the worktree")
+    })?;
+    let mut path = root.to_path_buf();
+    for component in relative.components() {
+        let std::path::Component::Normal(component) = component else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid recovery path"));
+        };
+        path.push(component);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "recovery through a symbolic link is disabled"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Read an existing regular file without treating a missing file as an empty file.
 pub fn read_live_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
     match fs::symlink_metadata(path) {
