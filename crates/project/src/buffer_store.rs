@@ -1,6 +1,6 @@
 use crate::{
     ProjectPath,
-    local_history::{HistoryWriter, LocalHistory},
+    local_history::HistoryWriter,
     lsp_store::OpenLspBufferHandle,
     worktree_store::{WorktreeStore, WorktreeStoreEvent},
 };
@@ -480,7 +480,21 @@ impl LocalBufferStore {
         cx: &mut Context<BufferStore>,
     ) {
         let snapshot = worktree_handle.read(cx).snapshot();
-        for (path, entry_id, _) in changes {
+        for (path, entry_id, change) in changes {
+            let history = this.as_local_mut().and_then(|local| local.local_history.clone());
+            if let Some(history) = history {
+                let project_path = ProjectPath { worktree_id: snapshot.id(), path: path.clone() };
+                let open = this.get_by_path(&project_path).is_some();
+                let absolute = snapshot.absolutize(path);
+                if matches!(change, PathChange::Removed) {
+                    history.record_disk(absolute, true);
+                } else if !open && snapshot.entry_for_path(path).is_some_and(|entry| {
+                    entry.is_file() && !entry.is_ignored && !entry.is_external
+                        && !entry.is_private && !entry.is_fifo
+                }) {
+                    history.record_disk(absolute, false);
+                }
+            }
             Self::local_worktree_entry_changed(
                 this,
                 *entry_id,
@@ -851,7 +865,7 @@ impl BufferStore {
             .read(cx)
             .fs()
             .filter(|fs| !fs.is_fake())
-            .and_then(|_| HistoryWriter::new(LocalHistory::default_location()).log_err());
+            .and_then(|_| HistoryWriter::shared().log_err());
         let history_quit_subscription = local_history.clone().map(|history| {
             cx.on_app_quit(move |_, _| {
                 let history = history.clone();
@@ -1106,7 +1120,11 @@ impl BufferStore {
                 if buffer.base_buffer().is_none() {
                     buffer.set_revision_observer(
                         move |buffer, cx| {
-                            if let Some(file) = buffer.file().and_then(|file| file.as_local()) {
+                            if let Some(file) = buffer.file()
+                                && !file.is_private()
+                                && !matches!(file.disk_state(), DiskState::Deleted | DiskState::Historic { .. })
+                                && let Some(file) = file.as_local()
+                            {
                                 history.record(file.abs_path(cx), buffer.text_snapshot());
                             }
                         },
