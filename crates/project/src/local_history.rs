@@ -681,4 +681,26 @@ mod tests {
         assert_eq!(revisions[1].read().unwrap(), b"unsaved");
     }
 
+    #[test]
+    fn recovery_live_read_distinguishes_missing_empty_and_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file");
+        assert_eq!(read_live_file(&path).unwrap(), None);
+        fs::write(&path, b"").unwrap();
+        assert_eq!(read_live_file(&path).unwrap(), Some(vec![]));
+        assert!(read_live_file(directory.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_rejects_symbolic_link_targets() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target");
+        let link = directory.path().join("link");
+        fs::write(&target, b"unchanged").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(read_live_file(&link).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"unchanged");
+    }
+
 }
