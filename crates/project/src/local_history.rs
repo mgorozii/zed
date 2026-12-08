@@ -604,4 +604,60 @@ mod tests {
         assert_eq!(history.timeline(&path).unwrap()[0].revision.read().unwrap(), b"legacy");
     }
 
+    #[test]
+    fn rejects_tampered_source_index_and_path_traversal() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let path = file("src/a");
+        history.record(&path, b"old", 1).unwrap();
+        fs::write(history.directory_for(&path).join("source-path"), file("elsewhere").to_str().unwrap()).unwrap();
+        assert_eq!(history.timeline(&file("src")).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(history.record(&file("src/../outside"), b"bad", 2).is_err());
+    }
+
+    #[test]
+    fn worker_records_closed_files_and_deletion_in_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("history");
+        let file = directory.path().join("closed");
+        let writer = HistoryWriter::new(LocalHistory::new(root.clone())).unwrap();
+        fs::write(&file, b"closed file").unwrap();
+        writer.record_disk(file.clone(), false);
+        futures::executor::block_on(writer.flush()).unwrap();
+        fs::remove_file(&file).unwrap();
+        writer.record_disk(file.clone(), true);
+        futures::executor::block_on(writer.flush()).unwrap();
+        let history = LocalHistory::new(root);
+        let revisions = history.revisions(&file).unwrap();
+        assert_eq!(revisions.len(), 2);
+        assert_eq!(revisions[0].read().unwrap(), b"closed file");
+        assert!(revisions[1].is_deleted());
+    }
+
+    #[test]
+    fn selected_fragment_preserves_other_edits_and_rejects_stale_preview() {
+        let old = "a\nold first\ncommon\nold second\nz\n";
+        let current = "a\nnew first\ncommon\nnew second\nz\n";
+        let edits = language::text_diff(current, old);
+        assert!(edits.len() >= 2);
+        let (range, replacement) = &edits[0];
+        let restored = restore_fragment(current, current, range.clone(), replacement).unwrap();
+        assert!(restored.contains("old first"));
+        assert!(restored.contains("new second"));
+        assert!(restore_fragment(current, "changed externally", range.clone(), replacement).is_err());
+        assert!(restore_fragment("é", "é", 1..2, "x").is_err());
+    }
+
+    #[test]
+    fn recovery_checkpoint_preserves_live_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let path = file("a");
+        history.record(&path, b"historic", 1).unwrap();
+        history.checkpoint(&path, b"unsaved").unwrap();
+        let revisions = history.revisions(&path).unwrap();
+        assert_eq!(revisions[0].read().unwrap(), b"historic");
+        assert_eq!(revisions[1].read().unwrap(), b"unsaved");
+    }
+
 }
