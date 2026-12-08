@@ -41,8 +41,11 @@
       "alt-shift-g": "editor::SplitSelectionIntoLines",
       "ctrl-g": ["editor::SelectNext", { "replace_newest": false }],
       "ctrl-shift-g": "editor::UndoSelection",
-      "ctrl-cmd-g": ["editor::SelectPrevious", { "replace_newest": false }],
+      "ctrl-cmd-g": "editor::SelectAllMatches",
       "cmd-/": ["editor::ToggleComments", { "advance_downwards": true, "comment_empty_lines": true }],
+      "cmd-alt-/": "editor::ToggleBlockComments",
+      "f1": "editor::Hover",
+      "cmd-shift-c": "editor::CopyPath",
       "alt-up": "editor::SelectLargerSyntaxNode",
       "alt-down": "editor::SelectSmallerSyntaxNode",
       "shift-alt-up": "editor::MoveLineUp",
@@ -127,6 +130,7 @@
   {
     "context": "Workspace",
     "bindings": {
+      "cmd-s": "workspace::SaveAll",
       "cmd-shift-f12": "workspace::ToggleAllDocks",
       "cmd-shift-r": ["pane::DeploySearch", { "replace_enabled": true }],
       "ctrl-alt-r": "task::Spawn",
