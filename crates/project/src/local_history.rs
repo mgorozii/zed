@@ -250,6 +250,33 @@ mod tests {
     }
 
     #[test]
+    fn flush_waits_for_all_queued_revisions() {
+        let directory = tempfile::tempdir().unwrap();
+        let writer = HistoryWriter::new(LocalHistory::new(directory.path().to_owned())).unwrap();
+        let path = file("main.rs");
+        for text in ["before", "after"] {
+            let buffer = text::Buffer::new(
+                text::ReplicaId::LOCAL,
+                text::BufferId::new(1).unwrap(),
+                text,
+            );
+            writer.record(path.clone(), buffer.into_snapshot());
+        }
+        futures::executor::block_on(writer.flush()).unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        assert_eq!(contents(&history, &path), vec![b"before".to_vec(), b"after".to_vec()]);
+    }
+
+    #[test]
+    fn opening_history_does_not_create_recursive_snapshots() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let path = directory.path().join("some.snapshot");
+        history.record(&path, b"snapshot", 1).unwrap();
+        assert!(history.revisions(&path).unwrap().is_empty());
+    }
+
+    #[test]
     fn reports_storage_failure() {
         let directory = tempfile::tempdir().unwrap();
         let invalid_root = directory.path().join("not-a-directory");
