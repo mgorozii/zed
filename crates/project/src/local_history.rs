@@ -6,10 +6,11 @@
 use futures::channel::oneshot;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{OnceLock, mpsc},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -22,6 +23,14 @@ pub struct Revision {
     /// Unix nanoseconds, incremented if necessary to preserve revision order.
     pub timestamp_nanos: u128,
     path: PathBuf,
+    checksum: Option<String>,
+    deleted: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TimelineEntry {
+    pub source: PathBuf,
+    pub revision: Revision,
 }
 
 impl Revision {
@@ -29,8 +38,21 @@ impl Revision {
         &self.path
     }
 
+    pub fn is_deleted(&self) -> bool {
+        self.deleted
+    }
+
     pub fn read(&self) -> io::Result<Vec<u8>> {
-        fs::read(&self.path)
+        if self.deleted {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "file was deleted"));
+        }
+        let bytes = fs::read(&self.path)?;
+        if let Some(expected) = &self.checksum
+            && &format!("{:x}", Sha256::digest(&bytes)) != expected
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "local history checksum mismatch"));
+        }
+        Ok(bytes)
     }
 }
 
@@ -63,68 +85,177 @@ impl LocalHistory {
                 continue;
             }
             let name = entry.file_name();
-            let Some(timestamp) = name.to_str().and_then(|name| name.strip_suffix(".snapshot")) else {
+            let Some(name) = name.to_str() else { continue };
+            let (stem, deleted) = if let Some(stem) = name.strip_suffix(".snapshot") {
+                (stem, false)
+            } else if let Some(stem) = name.strip_suffix(".deleted") {
+                (stem, true)
+            } else {
                 continue;
             };
-            let Ok(timestamp_nanos) = timestamp.parse::<u128>() else {
-                continue;
+            let (timestamp, checksum) = match stem.split_once('-') {
+                Some((timestamp, checksum)) if checksum.len() == 64 && checksum.bytes().all(|b| b.is_ascii_hexdigit()) => (timestamp, Some(checksum.to_owned())),
+                Some(_) => continue,
+                None => (stem, None), // legacy v1 snapshot
             };
-            revisions.push(Revision { timestamp_nanos, path: entry.path() });
+            let Ok(timestamp_nanos) = timestamp.parse::<u128>() else { continue };
+            revisions.push(Revision { timestamp_nanos, path: entry.path(), checksum, deleted });
         }
         revisions.sort_unstable_by_key(|revision| revision.timestamp_nanos);
         Ok(revisions)
     }
 
-    pub fn record(&self, path: &Path, contents: &[u8], timestamp_nanos: u128) -> io::Result<()> {
-        if !path.is_absolute() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "history requires an absolute path"));
+    fn ensure_root(&self) -> io::Result<()> {
+        fs::create_dir_all(&self.root)?;
+        if !fs::symlink_metadata(&self.root)?.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid history root"));
         }
-        // Opening a history snapshot in Zed must not recursively record it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+
+    fn lock(&self) -> io::Result<fs::File> {
+        self.ensure_root()?;
+        let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+            .open(self.root.join(".writer-lock"))?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    fn sync_directory(path: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        fs::File::open(path)?.sync_all()?;
+        #[cfg(not(unix))]
+        let _ = path;
+        Ok(())
+    }
+
+    pub fn record(&self, path: &Path, contents: &[u8], timestamp_nanos: u128) -> io::Result<()> {
+        self.record_state(path, Some(contents), timestamp_nanos)
+    }
+
+    pub fn record_deleted(&self, path: &Path, timestamp_nanos: u128) -> io::Result<()> {
+        self.record_state(path, None, timestamp_nanos)
+    }
+
+    fn record_state(&self, path: &Path, contents: Option<&[u8]>, timestamp_nanos: u128) -> io::Result<()> {
+        if !path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "history requires a normalized absolute path"));
+        }
         if path.starts_with(&self.root) {
             return Ok(());
         }
+        let source = path.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 path is unsupported"))?;
+        let _lock = self.lock()?;
         let directory = self.directory_for(path);
+        if contents.is_none() && !directory.exists() {
+            return Ok(());
+        }
         fs::create_dir_all(&directory)?;
-        // Keep a human-readable source path alongside the snapshots for recovery.
         let source_path = directory.join("source-path");
         if !source_path.exists() {
             let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
-            temporary.write_all(path.to_string_lossy().as_bytes())?;
+            temporary.write_all(source.as_bytes())?;
             temporary.as_file().sync_all()?;
-            if let Err(error) = temporary.persist_noclobber(&source_path) {
-                if error.error.kind() != io::ErrorKind::AlreadyExists {
-                    return Err(error.error);
-                }
+            temporary.persist_noclobber(&source_path).map_err(|error| error.error)?;
+        } else if fs::read(&source_path)? != source.as_bytes() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "history source path mismatch"));
+        }
+        Self::sync_directory(&directory)?;
+        Self::sync_directory(&self.root)?;
+
+        let revisions = self.revisions(path)?;
+        let mut timestamp = timestamp_nanos;
+        if let Some(previous) = revisions.last() {
+            let duplicate = match contents {
+                Some(bytes) => !previous.deleted && previous.read()? == bytes,
+                None => previous.deleted,
+            };
+            if duplicate { return Ok(()); }
+            timestamp = timestamp.max(previous.timestamp_nanos.checked_add(1).ok_or_else(|| {
+                io::Error::other("local history timestamp overflow")
+            })?);
+        } else if contents.is_none() {
+            return Ok(());
+        }
+        let bytes = contents.unwrap_or_default();
+        let digest = Sha256::digest(bytes);
+        let extension = if contents.is_some() { "snapshot" } else { "deleted" };
+        let destination = directory.join(format!("{timestamp:039}-{digest:x}.{extension}"));
+        let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
+        temporary.write_all(bytes)?;
+        temporary.as_file().sync_all()?;
+        temporary.persist_noclobber(&destination).map_err(|error| error.error)?;
+        Self::sync_directory(&directory)?;
+        Ok(())
+    }
+
+    /// Includes the specified file or every tracked descendant of a directory.
+    /// Paths are compared component-wise, so "src" never matches "src-other".
+    pub fn timeline(&self, scope: &Path) -> io::Result<Vec<TimelineEntry>> {
+        let _lock = self.lock()?;
+        let mut timeline = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() { continue; }
+            let source = match fs::read_to_string(entry.path().join("source-path")) {
+                Ok(source) => PathBuf::from(source),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if !source.is_absolute()
+                || source.components().any(|c| matches!(c, std::path::Component::ParentDir))
+                || self.directory_for(&source) != entry.path()
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid history source index"));
+            }
+            if source.starts_with(scope) {
+                timeline.extend(self.revisions(&source)?.into_iter().map(|revision| TimelineEntry {
+                    source: source.clone(), revision,
+                }));
             }
         }
+        timeline.sort_unstable_by(|a, b| b.revision.timestamp_nanos.cmp(&a.revision.timestamp_nanos).then_with(|| a.source.cmp(&b.source)));
+        Ok(timeline)
+    }
 
-        loop {
-            let revisions = self.revisions(path)?;
-            let mut timestamp = timestamp_nanos;
-            if let Some(previous) = revisions.last() {
-                if previous.read()? == contents {
-                    return Ok(());
-                }
-                timestamp = timestamp.max(previous.timestamp_nanos.checked_add(1).ok_or_else(|| {
-                    io::Error::other("local history timestamp overflow")
-                })?);
-            }
-
-            let destination = directory.join(format!("{timestamp:039}.snapshot"));
-            let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
-            temporary.write_all(contents)?;
-            temporary.as_file().sync_all()?;
-            match temporary.persist_noclobber(&destination) {
-                Ok(_) => {
-                    // On Unix, also persist the directory entry.
-                    #[cfg(unix)]
-                    fs::File::open(&directory)?.sync_all()?;
-                    return Ok(());
-                }
-                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error.error),
+    pub fn state_at(&self, scope: &Path, timestamp: u128) -> io::Result<BTreeMap<PathBuf, Revision>> {
+        let mut states = BTreeMap::new();
+        for entry in self.timeline(scope)?.into_iter().rev() {
+            if entry.revision.timestamp_nanos > timestamp { continue; }
+            if entry.revision.deleted {
+                states.remove(&entry.source);
+            } else {
+                states.insert(entry.source, entry.revision);
             }
         }
+        Ok(states)
+    }
+
+    /// Materialize a tracked point in time into a fresh private directory.
+    /// Never overwrite live files. Failed or corrupt exports are removed.
+    pub fn export_at(&self, scope: &Path, timestamp: u128, parent: &Path) -> io::Result<PathBuf> {
+        let states = self.state_at(scope, timestamp)?;
+        let temporary = tempfile::Builder::new().prefix("zed-local-history-").tempdir_in(parent)?;
+        for (source, revision) in states {
+            let mut relative = source.strip_prefix(scope).map_err(io::Error::other)?;
+            if relative.as_os_str().is_empty() {
+                relative = Path::new(source.file_name().ok_or_else(|| io::Error::other("invalid source filename"))?);
+            }
+            if !relative.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid recovery path"));
+            }
+            let destination = temporary.path().join(relative);
+            fs::create_dir_all(destination.parent().ok_or_else(|| io::Error::other("invalid recovery destination"))?)?;
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(destination)?;
+            file.write_all(&revision.read()?)?;
+            file.sync_all()?;
+        }
+        Ok(temporary.keep())
     }
 }
 
@@ -136,6 +267,7 @@ struct PendingRevision {
 
 enum HistoryCommand {
     Record(PendingRevision),
+    Disk(PathBuf, u128, bool),
     Flush(oneshot::Sender<io::Result<()>>),
 }
 
@@ -147,6 +279,14 @@ pub(crate) struct HistoryWriter {
 }
 
 impl HistoryWriter {
+    pub(crate) fn shared() -> io::Result<Self> {
+        static WRITER: OnceLock<HistoryWriter> = OnceLock::new();
+        if let Some(writer) = WRITER.get() { return Ok(writer.clone()); }
+        let writer = Self::new(LocalHistory::default_location())?;
+        let _ = WRITER.set(writer);
+        Ok(WRITER.get().expect("history writer initialized").clone())
+    }
+
     pub(crate) fn new(history: LocalHistory) -> io::Result<Self> {
         let (sender, receiver) = mpsc::channel::<HistoryCommand>();
         std::thread::Builder::new()
@@ -163,6 +303,23 @@ impl HistoryWriter {
                                 revision.timestamp_nanos,
                             ) {
                                 log::error!("Failed to record local history: {error}");
+                                failure = Some(error);
+                            }
+                        }
+                        HistoryCommand::Disk(path, timestamp, deleted) => {
+                            let result = if deleted {
+                                // A removed entry can also be a rename or a scan artifact.
+                                if path.exists() { Ok(()) } else { history.record_deleted(&path, timestamp) }
+                            } else {
+                                match fs::symlink_metadata(&path) {
+                                    Ok(metadata) if metadata.is_file() => fs::read(&path).and_then(|bytes| history.record(&path, &bytes, timestamp)),
+                                    Ok(_) => Ok(()),
+                                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                                    Err(error) => Err(error),
+                                }
+                            };
+                            if let Err(error) = result {
+                                log::error!("Failed to record filesystem history: {error}");
                                 failure = Some(error);
                             }
                         }
@@ -189,6 +346,13 @@ impl HistoryWriter {
             }))
             .is_err()
         {
+            log::error!("Local history worker has stopped");
+        }
+    }
+
+    pub(crate) fn record_disk(&self, path: PathBuf, deleted: bool) {
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        if self.sender.send(HistoryCommand::Disk(path, timestamp, deleted)).is_err() {
             log::error!("Local history worker has stopped");
         }
     }
