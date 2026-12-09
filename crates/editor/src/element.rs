@@ -772,6 +772,8 @@ impl EditorElement {
             register_action(editor, window, Editor::undo);
             register_action(editor, window, Editor::redo);
             register_action(editor, window, Editor::toggle_comments);
+            register_action(editor, window, Editor::add_line_comments);
+            register_action(editor, window, Editor::remove_line_comments);
             register_action(editor, window, Editor::toggle_block_comments);
             register_action(editor, window, Editor::toggle_markdown_block_quote);
             register_action(editor, window, Editor::unwrap_syntax_node);
