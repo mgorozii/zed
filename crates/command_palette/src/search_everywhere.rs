@@ -9,7 +9,7 @@ use gpui::{
 };
 use picker::{Picker, PickerDelegate};
 use project::{Project, ProjectPath, Symbol, lsp_store::SymbolLocation};
-use ui::{Label, ListItem, ListItemSpacing, prelude::*};
+use ui::{Button, Label, ListItem, ListItemSpacing, prelude::*};
 use util::ResultExt;
 use workspace::{ModalView, Workspace};
 
@@ -38,6 +38,15 @@ enum Category {
 impl Category {
     fn includes(self, other: Self) -> bool {
         self == Self::All || self == other
+    }
+
+    fn with_query(self, query: &str) -> String {
+        match self {
+            Self::All => query.to_owned(),
+            Self::Files => format!("f: {query}"),
+            Self::Symbols => format!("s: {query}"),
+            Self::Actions => format!("a: {query}"),
+        }
     }
 
     fn label(self) -> &'static str {
@@ -113,6 +122,17 @@ enum Target {
 // Boxed actions use the Action trait's cloning API instead of relying on
 // concrete action types.
 impl Target {
+    fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::File(a), Self::File(b)) => a == b,
+            (Self::Symbol(a), Self::Symbol(b)) => {
+                a.name == b.name && a.path == b.path && a.range == b.range
+            }
+            (Self::Action(a), Self::Action(b)) => a.name() == b.name(),
+            _ => false,
+        }
+    }
+
     fn clone_target(&self) -> Self {
         match self {
             Self::File(path) => Self::File(path.clone()),
@@ -186,6 +206,7 @@ impl SearchEverywhereModal {
                 results: Vec::new(),
                 category: Category::All,
                 selected: 0,
+                selection_pinned: false,
                 generation: 0,
             };
             let picker = cx.new(|cx| {
@@ -239,6 +260,7 @@ struct SearchDelegate {
     results: Vec<SearchResult>,
     category: Category,
     selected: usize,
+    selection_pinned: bool,
     generation: u64,
 }
 
@@ -247,6 +269,9 @@ impl SearchDelegate {
         if self.generation != generation {
             return;
         }
+        let selected = self.selection_pinned
+            .then(|| self.results.get(self.selected).map(|result| result.target.clone_target()))
+            .flatten();
         self.results.extend(results);
         self.results.sort_by(|a, b| {
             b.score.cmp(&a.score)
@@ -255,12 +280,21 @@ impl SearchDelegate {
                 .then_with(|| a.detail.cmp(&b.detail))
         });
         let mut counts = [0; 4];
+        let mut seen: Vec<Target> = Vec::new();
         self.results.retain(|entry| {
             let count = &mut counts[entry.category() as usize];
+            if *count >= MAX_PER_CATEGORY
+                || seen.iter().any(|target| target.same_target(&entry.target))
+            {
+                return false;
+            }
             *count += 1;
-            *count <= MAX_PER_CATEGORY
+            seen.push(entry.target.clone_target());
+            true
         });
-        self.selected = self.selected.min(self.results.len().saturating_sub(1));
+        self.selected = selected
+            .and_then(|target| self.results.iter().position(|result| result.target.same_target(&target)))
+            .unwrap_or(0);
     }
 }
 
@@ -284,6 +318,7 @@ impl PickerDelegate for SearchDelegate {
     }
 
     fn set_selected_index(&mut self, ix: usize, _: &mut Window, _: &mut Context<Picker<Self>>) {
+        self.selection_pinned |= self.selected != ix;
         self.selected = ix;
     }
 
@@ -299,6 +334,7 @@ impl PickerDelegate for SearchDelegate {
         self.category = category;
         self.results.clear();
         self.selected = 0;
+        self.selection_pinned = false;
         let query = query.to_owned();
 
         let mut immediate = Vec::new();
@@ -342,6 +378,12 @@ impl PickerDelegate for SearchDelegate {
             let query = query.clone();
             Some(cx.background_spawn(async move {
                 let mut matches = Vec::new();
+                let prune = |matches: &mut Vec<(i32, String, String, ProjectPath)>| {
+                    matches.sort_by(|a, b| b.0.cmp(&a.0)
+                        .then_with(|| a.1.cmp(&b.1))
+                        .then_with(|| a.3.cmp(&b.3)));
+                    matches.truncate(MAX_PER_CATEGORY);
+                };
                 for tree in worktrees {
                     for entry in tree.files(false, 0) {
                         let label = entry.path.display(tree.path_style()).to_string();
@@ -354,18 +396,19 @@ impl PickerDelegate for SearchDelegate {
                             // match-quality tier.
                             let score = score + if recent.contains(&path) { 5 } else { 0 };
                             matches.push((score, label, tree.root_name_str().to_owned(), path));
+                            if matches.len() >= MAX_PER_CATEGORY * 4 {
+                                prune(&mut matches);
+                            }
                         }
                     }
                 }
-                matches.sort_by(|a, b| b.0.cmp(&a.0)
-                    .then_with(|| a.1.cmp(&b.1))
-                    .then_with(|| a.3.cmp(&b.3)));
-                matches.truncate(MAX_PER_CATEGORY);
+                prune(&mut matches);
                 matches
             }))
         } else {
             None
         };
+        let path_style = self.project.read(cx).path_style(cx);
         let symbol_task = if category.includes(Category::Symbols) {
             Some(self.project.update(cx, |project, cx| project.symbols(&query, cx)))
         } else {
@@ -395,7 +438,7 @@ impl PickerDelegate for SearchDelegate {
                             SymbolLocation::InProject(path) => {
                                 // Relative path is included in the result to
                                 // distinguish identically named symbols.
-                                format!("{:?}", path.path)
+                                path.path.display(path_style).to_string()
                             }
                             SymbolLocation::OutsideProject { abs_path, .. } => abs_path.display().to_string(),
                         };
@@ -473,11 +516,26 @@ impl PickerDelegate for SearchDelegate {
         self.modal.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
     }
 
-    fn render_header(&self, _: &mut Window, _: &mut Context<Picker<Self>>) -> Option<AnyElement> {
+    fn render_header(&self, _: &mut Window, cx: &mut Context<Picker<Self>>) -> Option<AnyElement> {
+        let picker = cx.weak_entity();
         Some(
-            h_flex().p_2().justify_between()
-                .child(Label::new(format!("Search Everywhere · {}", self.category.label())))
-                .child(Label::new("Tab: All / Files / Symbols / Actions").size(LabelSize::Small))
+            h_flex().p_2().gap_1()
+                .child(Label::new(format!("Search · {}", self.category.label())))
+                .children([
+                    (Category::All, "search-all", "All"),
+                    (Category::Files, "search-files", "Files"),
+                    (Category::Symbols, "search-symbols", "Symbols"),
+                    (Category::Actions, "search-actions", "Actions"),
+                ].map(|(category, id, label)| {
+                    let picker = picker.clone();
+                    Button::new(id, label).on_click(move |_, window, cx| {
+                        picker.update(cx, |picker, cx| {
+                            let query = picker.query(cx);
+                            let (_, query) = parse_query(&query);
+                            picker.set_query(&category.with_query(query), window, cx);
+                        }).ok();
+                    })
+                }))
                 .into_any_element()
         )
     }
@@ -537,6 +595,12 @@ mod tests {
 
     #[gpui::test]
     async fn test_search_everywhere_files_symbols_actions_and_filters(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let app_state = workspace::AppState::test(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            menu::init();
+            workspace::init(app_state, cx);
+        });
         let mut cx = EditorLspTestContext::new_rust(
             lsp::ServerCapabilities {
                 workspace_symbol_provider: Some(lsp::OneOf::Left(true)),
@@ -545,6 +609,7 @@ mod tests {
             cx,
         )
         .await;
+        cx.set_state("fn file_symbol() {\n    let x = 1;\n}ˇ");
         let uri = cx.buffer_lsp_url.clone();
         let _requests = cx.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(
             move |params, _, _| {
@@ -559,7 +624,7 @@ mod tests {
                         deprecated: None,
                         location: lsp::Location::new(
                             uri,
-                            lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 0)),
+                            lsp::Range::new(lsp::Position::new(0, 3), lsp::Position::new(0, 14)),
                         ),
                         container_name: None,
                     };
@@ -586,6 +651,7 @@ mod tests {
         picker.read_with(&*cx.cx, |picker, _| {
             assert!(picker.delegate.results.iter().any(|entry| entry.category() == Category::Files));
             assert!(picker.delegate.results.iter().any(|entry| entry.category() == Category::Symbols));
+            assert!(picker.delegate.results.iter().any(|entry| entry.category() == Category::Actions));
         });
 
         picker.update_in(&mut *cx.cx, |picker, window, cx| picker.set_query("a: file", window, cx));
@@ -601,5 +667,27 @@ mod tests {
             assert!(!picker.delegate.results.is_empty());
             assert!(picker.delegate.results.iter().all(|entry| entry.category() == Category::Files));
         });
+
+        // A superseded response must not reintroduce a result from another category.
+        picker.update(&mut *cx.cx, |picker, _| {
+            let generation = picker.delegate.generation;
+            picker.delegate.merge(generation - 1, vec![SearchResult {
+                title: "stale".into(),
+                detail: String::new(),
+                score: 1000,
+                target: Target::Action(menu::Confirm.boxed_clone()),
+            }]);
+            assert!(picker.delegate.results.iter().all(|entry| entry.category() == Category::Files));
+        });
+
+        // Confirming a symbol must navigate to its actual range.
+        picker.update_in(&mut *cx.cx, |picker, window, cx| picker.set_query("s: file_symbol", window, cx));
+        cx.run_until_parked();
+        picker.read_with(&*cx.cx, |picker, _| {
+            assert_eq!(picker.delegate.results[0].category(), Category::Symbols);
+        });
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        cx.assert_editor_state("fn ˇfile_symbol() {\n    let x = 1;\n}");
     }
 }
