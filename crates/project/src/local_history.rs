@@ -773,6 +773,16 @@ pub fn history_patch(name: &str, before: Option<&[u8]>, after: Option<&[u8]>) ->
     Ok(result)
 }
 
+/// Atomically write a patch without overwriting existing user data.
+pub fn save_history_patch(destination: &Path, patch: &str) -> io::Result<()> {
+    let parent = destination.parent().ok_or_else(|| io::Error::other("Patch needs a parent folder"))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(patch.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    temporary.persist_noclobber(destination).map_err(|error| error.error)?;
+    LocalHistory::sync_directory(parent)
+}
+
 /// Check scope membership and reject symbolic links below the worktree root.
 /// The caller must recheck immediately before a destructive operation.
 pub fn validate_recovery_target(root: &Path, target: &Path) -> io::Result<()> {
