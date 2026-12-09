@@ -1,13 +1,13 @@
 # Keyboard shortcut compatibility audit
 
-Baseline: main, 2026-12-09. Non-modal, US-QWERTY. M = macOS, L = Linux, W = Windows. IDEA W/L uses the documented Windows default as the starting target; native Linux variants and OS-reserved chords require separate validation. VS Code is the per-OS default. No user/extension overrides assumed.
+Baseline: main at `9c4be0217f90527a842a388200f8ef0bd88dacdd`, 2026-12-09. The audit columns below retain baseline results; implemented changes are tracked in the first-batch section. Non-modal, US-QWERTY. M = macOS, L = Linux, W = Windows. IDEA W/L uses the documented Windows default as the starting target; native Linux variants and OS-reserved chords require separate validation. VS Code is the per-OS default. No user/extension overrides assumed.
 
 ## Sources
 
 - [JetBrains Top 15](https://blog.jetbrains.com/idea/2020/03/top-15-intellij-idea-shortcuts/), [Navigation shortcuts](https://blog.jetbrains.com/idea/2020/09/top-5-navigation-keyboard-shortcuts-in-intellij-idea-shortcuts/), [Editor tips](https://blog.jetbrains.com/idea/2020/08/editor-tips-and-tricks-in-intellij-idea/), [Underrated shortcuts](https://blog.jetbrains.com/idea/2022/10/top-underrated-shortcuts/).
 - [IDEA macOS default](https://www.jetbrains.com/help/idea/reference-keymap-mac-default.html), [IDEA Windows default](https://www.jetbrains.com/help/idea/reference-keymap-win-default.html).
 - [VS Code default reference](https://code.visualstudio.com/docs/reference/default-keybindings), [VS Code tips](https://code.visualstudio.com/docs/editing/getting-started/tips-and-tricks), [MDN tips](https://developer.mozilla.org/en-US/blog/vs-code-tips-tricks/).
-- Zed: [native keymaps and overlays](../../assets/keymaps), [keymap documentation](../src/key-bindings.md). Complete declaration snapshot for the three defaults, four overlays and two specific-override files: [bindings.tsv](bindings.tsv).
+- Zed: [native keymaps and overlays](../../assets/keymaps), [keymap documentation](../src/key-bindings.md). Current declaration inventory for the three defaults, four overlays and two specific-override files: [bindings.tsv](bindings.tsv) (3,266 declarations, 628 distinct non-null action names after this batch). Baseline inventory: [initial snapshot](https://github.com/mgorozii/zed/blob/c9ffe474a535023d1ff8dc459a21cfc1e4452e56/docs/keymap-compatibility/bindings.tsv).
 
 ## Interpretation
 
@@ -59,8 +59,8 @@ This is a prioritized semantic first pass. Zed native cells enumerate matching d
 | Editing: Toggle case | `editor::ToggleCase` | M: —<br>L: —<br>W: — | M: `cmd-shift-u`<br>W/L: `ctrl-shift-u` | M: —<br>L: —<br>W: — | M: declared<br>L: declared<br>W: declared | M: —<br>L: —<br>W: — |  |
 | Editing: Toggle line comment | `editor::ToggleComments` | M: `cmd-/`<br>L: `ctrl-/`, `ctrl-k ctrl-c`<br>W: `ctrl-/`, `ctrl-k ctrl-c` | M: `cmd-/`<br>W/L: `ctrl-/` | M: `cmd-/`<br>L: `ctrl-/`<br>W: `ctrl-/` | M: declared<br>L: declared<br>W: declared | M: declared<br>L: declared<br>W: declared | Check cursor movement and empty-line arguments. |
 | Editing: Block comment | `editor::ToggleBlockComments` | M: `cmd-k cmd-/`, `shift-alt-a`<br>L: `ctrl-k ctrl-/`, `shift-alt-a`<br>W: `ctrl-k ctrl-/`, `shift-alt-a` | M: `cmd-alt-/`<br>W/L: `ctrl-shift-/` | M: `shift-alt-a`<br>L: `ctrl-shift-a`<br>W: `shift-alt-a` | M: missing<br>L: missing<br>W: missing | M: declared<br>L: declared<br>W: declared |  |
-| Editing: Add line comment | — | M: —<br>L: —<br>W: — | M: —<br>W/L: — | M: `cmd-k cmd-c`<br>L: `ctrl-k ctrl-c`<br>W: `ctrl-k ctrl-c` | M: —<br>L: —<br>W: — | M: GAP<br>L: GAP<br>W: GAP | Idempotent; current overlay toggles. |
-| Editing: Remove line comment | — | M: —<br>L: —<br>W: — | M: —<br>W/L: — | M: `cmd-k cmd-u`<br>L: `ctrl-k ctrl-u`<br>W: `ctrl-k ctrl-u` | M: —<br>L: —<br>W: — | M: GAP<br>L: GAP<br>W: GAP | Idempotent; separate behavior needed. |
+| Editing: Add line comment | — | M: —<br>L: —<br>W: — | M: —<br>W/L: — | M: `cmd-k cmd-c`<br>L: `ctrl-k ctrl-c`<br>W: `ctrl-k ctrl-c` | M: —<br>L: —<br>W: — | M: GAP<br>L: GAP<br>W: GAP | Upstream force-add adds another marker even if all lines are already commented; baseline overlay incorrectly toggled. |
+| Editing: Remove line comment | — | M: —<br>L: —<br>W: — | M: —<br>W/L: — | M: `cmd-k cmd-u`<br>L: `ctrl-k ctrl-u`<br>W: `ctrl-k ctrl-u` | M: —<br>L: —<br>W: — | M: GAP<br>L: GAP<br>W: GAP | Upstream force-remove removes one marker from each commented line in a mixed selection; baseline had no dedicated action. |
 | Editing: Select all | `editor::SelectAll` | M: `cmd-a`<br>L: `ctrl-a`, `ctrl-shift-a`<br>W: `ctrl-a`, `ctrl-shift-a` | M: `cmd-a`<br>W/L: `ctrl-a` | M: `cmd-a`<br>L: `ctrl-a`<br>W: `ctrl-a` | M: declared<br>L: declared<br>W: declared | M: declared<br>L: declared<br>W: declared |  |
 | Editing: Select line | `editor::SelectLine` | M: `cmd-l`<br>L: `ctrl-l`<br>W: `ctrl-l` | M: —<br>W/L: — | M: `cmd-l`<br>L: `ctrl-l`<br>W: `ctrl-l` | M: —<br>L: —<br>W: — | M: declared<br>L: declared<br>W: declared |  |
 | Editing: Expand syntax selection | `editor::SelectLargerSyntaxNode` | M: `cmd-ctrl-right`, `ctrl-shift-right`<br>L: `alt-shift-right`<br>W: `shift-alt-right` | M: `alt-up`<br>W/L: `ctrl-w` | M: `ctrl-shift-cmd-right`<br>L: `shift-alt-right`<br>W: `shift-alt-right` | M: declared<br>L: declared<br>W: declared | M: declared<br>L: declared<br>W: declared |  |
@@ -151,13 +151,58 @@ This is a prioritized semantic first pass. Zed native cells enumerate matching d
 | Debug: Evaluate expression | — | M: —<br>L: —<br>W: — | M: `alt-f8`<br>W/L: `alt-f8` | M: —<br>L: —<br>W: — | M: GAP<br>L: GAP<br>W: GAP | M: —<br>L: —<br>W: — |  |
 | Debug: Run to cursor | — | M: —<br>L: —<br>W: — | M: `alt-f9`<br>W/L: `alt-f9` | M: —<br>L: —<br>W: — | M: GAP<br>L: GAP<br>W: GAP | M: —<br>L: —<br>W: — |  |
 
+
+## First implementation batch (pending Rust tests)
+
+| Intent | Change | Regression coverage |
+|---|---|---|
+| IDEA: block comments | macOS `cmd-alt-/`, Windows/Linux `ctrl-shift-/` | Editor context for each platform |
+| IDEA: all occurrences | macOS `ctrl-cmd-g`, Windows/Linux `ctrl-alt-shift-j` | Correct action; previous-selection action must not win |
+| IDEA: deselect last | Windows/Linux `alt-shift-j` → `editor::UndoSelection` | Reject previous-selection fallback; full IDEA deselect semantics still need behavioral verification |
+| IDEA: hover | macOS `f1` | Editor context |
+| IDEA: save all | macOS `cmd-s`, Windows/Linux `ctrl-s`; targeted unbind of Save | Workspace + pane + editor, no active-only Save fallback |
+| IDEA: tab navigation | macOS `cmd-shift-[` / `cmd-shift-]` | Pane context |
+| VS Code: references | `shift-f12` on all platforms; targeted unbind of GoToImplementation | Correct action and no implementation fallback |
+| VS Code: command palette | macOS `f1` | Workspace context; existing platform shortcuts retained |
+| VS Code: add/remove line comments | Two new editor actions and `secondary-k secondary-c` / `secondary-k secondary-u` equivalents | Chord resolution on all platforms; buffer behavior tests for mixed selections, already-commented lines, blanks and selection boundary |
+
+The comment implementation follows VS Code's distinct [ForceAdd/ForceRemove command modes](https://github.com/microsoft/vscode/blob/main/src/vs/editor/contrib/comment/browser/lineCommentCommand.ts) and [action registration](https://github.com/microsoft/vscode/blob/main/src/vs/editor/contrib/comment/browser/comment.ts). The new actions preserve the existing ToggleComments behavior and reuse Zed's language-aware comment editing. Block-only-language fallback, embedded language handling and exact indentation/cursor parity need more cross-editor fixtures.
+
+Test-first commits: [shortcut dispatch](https://github.com/mgorozii/zed/commit/aece2246477b6ef50704d9cb84e72bb759f389a4), [comment behavior](https://github.com/mgorozii/zed/commit/dde612a29151efea38566deb7828dc11c0725ef8).
+
+```sh
+cargo test -p zed test_keymap_compatibility
+cargo test -p editor test_force_add_and_remove_line_comments
+cargo test -p editor test_toggle_comment
+python3 docs/keymap-compatibility/generate_inventory.py --check
+```
+
+Rust toolchain and direct repository cloning were unavailable in the authoring environment. These are added tests, not verified passing tests; run in CI/on target OS before merging. The GPUI asset tests exercise three platform files on the host's keyboard parser, not real OS keyboard events.
+
+## Feature backlog derived from the matrix
+
+| Priority | Feature candidate | Expected behavior / acceptance |
+|---|---|---|
+| P0 | Unified Search Everywhere | One picker for actions, files and project symbols; category filters and recent items |
+| P0 | Complete current statement | Syntax-aware completion of semicolons/brackets and cursor placement; not NewlineBelow |
+| P0 | Refactor This | Context-filtered LSP refactoring actions; discoverability and keyboard navigation |
+| P1 | Clipboard history | Persistent list of recent copied items, keyboard selection and paste |
+| P1 | Navigate to test / implementation | Discover associated source/test files and symbols; language-specific support |
+| P1 | Inline Peek Definition / References | Inline preview with keyboard navigation and close without changing active pane |
+| P1 | Recent changes and MRU file switching | History of modified files and recency-aware switching |
+| P1 | Run Anything and build tasks | Context-sensitive run/debug configuration picker with appropriate task tags |
+| P2 | Column mode, keypad and double-modifier gestures | Platform-level input tests and consistent rectangular selection |
+| P2 | Debugger parity | Separate breakpoint editor/list, evaluate expression, run to cursor, and modern/legacy IDEA Mac mapping decisions |
+
+Each candidate needs a verified upstream interaction and a Zed code/action audit before claiming it is absent. Language-server-dependent features should be tested separately for supported languages.
+
 ## Maintenance / acceptance
 
 1. Prioritize navigation, daily editing, coding assistance and search, then Git, tool windows and debugger.
 2. Before changing an existing binding, add GPUI regression coverage for context stack, exact action and arguments, and negative cases (old fallback, different focus, or stopped/running debugger).
 3. For partial/missing functionality, create a separate feature proposal and behavioral test. Do not bind a superficially similar action as a substitute.
 4. Retain native defaults; put compatibility-specific fixes in overlays. Linux and Windows share overlay assets; use OS predicates where defaults differ.
-5. Update this matrix and regenerate the declaration inventory when adding a feature or changing bindings. For full upstream expansion, obtain IDEA active Keymap/action IDs including inherited/plugin actions and VS Code `Preferences: Open Default Keyboard Shortcuts (JSON)` for each OS. Keep version/source metadata and map by intent rather than shortcut text.
+5. Update this matrix and regenerate the declaration inventory with `python3 docs/keymap-compatibility/generate_inventory.py` when adding a feature or changing bindings. For full upstream expansion, obtain IDEA active Keymap/action IDs including inherited/plugin actions and VS Code `Preferences: Open Default Keyboard Shortcuts (JSON)` for each OS. Keep version/source metadata and map by intent rather than shortcut text.
 6. Treat actual resolution as unverified until Rust tests and manual OS checks pass.
 
 Static baseline counts (per intent/profile/platform, including aliases): declared=478, partial=1, GAP=57, —=196, missing=66.
