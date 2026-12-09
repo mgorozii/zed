@@ -1,6 +1,107 @@
 use super::*;
 
+fn is_refactoring(action: &LspAction) -> bool {
+    let LspAction::Action(action) = action else {
+        return false;
+    };
+    action.disabled.is_none()
+        && action.kind.as_ref().is_some_and(|kind| {
+            let kind = kind.as_str();
+            kind == "refactor" || kind.starts_with("refactor.")
+        })
+}
+
 impl Editor {
+    /// Request refactorings for the current selection even when the ordinary
+    /// code-action cache has not been filled. Servers can return additional
+    /// kinds despite the requested filter, so filter the response too.
+    pub fn refactor_this(
+        &mut self,
+        _: &RefactorThis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Cancel any previous menu request, including an outstanding refactor.
+        self.runnables_for_selection_toggle = Task::ready(());
+        if self.read_only(cx) || !matches!(self.mode, EditorMode::Full { .. }) {
+            return;
+        }
+        let was_refactor = matches!(
+            self.context_menu.borrow().as_ref(),
+            Some(CodeContextMenu::CodeActions(menu))
+                if menu.deployed_from == Some(CodeActionSource::Refactor)
+        );
+        self.context_menu.borrow_mut().take();
+        cx.notify();
+        if was_refactor {
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let selection = *self.selections.newest_anchor();
+        if selection.head().diff_base_anchor().is_some() {
+            return;
+        }
+        let display_snapshot = self.display_snapshot(cx);
+        let adjusted = self.selections.newest_adjusted(&display_snapshot);
+        let multibuffer = self.buffer.read(cx);
+        let Some((buffer, start)) = multibuffer.text_anchor_for_position(adjusted.start, cx) else {
+            return;
+        };
+        let Some((end_buffer, end)) = multibuffer.text_anchor_for_position(adjusted.end, cx) else {
+            return;
+        };
+        if buffer != end_buffer {
+            return;
+        }
+        let version = buffer.read(cx).version();
+        self.completion_tasks.clear();
+        self.discard_edit_prediction(EditPredictionDiscardReason::Ignored, cx);
+        crate::hover_popover::hide_hover(self, cx);
+        let request = project.update(cx, |project, cx| {
+            project.code_actions(&buffer, start..end, Some(vec![CodeActionKind::REFACTOR]), cx)
+        });
+        let provider: Rc<dyn CodeActionProvider> = Rc::new(project);
+        self.runnables_for_selection_toggle = cx.spawn_in(window, async move |editor, cx| {
+            let Some(actions) = request.await.log_err().flatten() else {
+                return;
+            };
+            let actions = actions.into_iter()
+                .filter(|action| is_refactoring(&action.lsp_action))
+                .map(|action| AvailableCodeAction { action, provider: provider.clone() })
+                .collect::<Vec<_>>();
+            if actions.is_empty() {
+                return;
+            }
+            editor.update_in(cx, |editor, window, cx| {
+                // A slow response must not reopen a menu at a different
+                // selection, after an edit, or after focus has moved away.
+                if *editor.selections.newest_anchor() != selection
+                    || buffer.read(cx).version() != version
+                    || !editor.focus_handle.is_focused(window)
+                    || editor.context_menu.borrow().is_some()
+                {
+                    return;
+                }
+                let actions = CodeActionContents::new(
+                    None,
+                    Some(Rc::from(actions)),
+                    Vec::new(),
+                    Default::default(),
+                );
+                *editor.context_menu.borrow_mut() = Some(CodeContextMenu::CodeActions(CodeActionsMenu {
+                    buffer,
+                    actions,
+                    selected_item: 0,
+                    scroll_handle: UniformListScrollHandle::default(),
+                    deployed_from: Some(CodeActionSource::Refactor),
+                }));
+                cx.notify();
+            }).log_err();
+        });
+    }
+
     /// Toggles an action selection menu for the latest selection.
     /// May show LSP code actions, code lens' command, runnables and potentially more entities applicable as actions.
     /// Previous menu toggled with this method will be closed.
