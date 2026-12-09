@@ -5926,11 +5926,12 @@ mod tests {
                 .split(" > ")
                 .map(|context| gpui::KeyContext::parse(context).unwrap())
                 .collect::<Vec<_>>();
+            let keystrokes = keystroke
+                .split_whitespace()
+                .map(|key| gpui::Keystroke::parse_with_os(key, cx.platform_info().os).unwrap())
+                .collect::<Vec<_>>();
             gpui::Keymap::new(bindings)
-                .bindings_for_input(
-                    &[gpui::Keystroke::parse_with_os(keystroke, cx.platform_info().os).unwrap()],
-                    &contexts,
-                )
+                .bindings_for_input(&keystrokes, &contexts)
                 .0
                 .iter()
                 .map(|binding| binding.action().name().to_string())
@@ -6239,6 +6240,63 @@ mod tests {
                     "{overlay}: {key} must not fall through to {forbidden}: {bindings:?}",
                 );
             }
+        }
+    }
+
+    #[gpui::test]
+    fn test_keymap_compatibility_comment_chords(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+
+        for (default, overlay, key, expected) in [
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/vscode.json",
+                "cmd-k cmd-c",
+                "editor::AddLineComments",
+            ),
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/vscode.json",
+                "cmd-k cmd-u",
+                "editor::RemoveLineComments",
+            ),
+            (
+                "keymaps/default-linux.json",
+                "keymaps/linux/vscode.json",
+                "ctrl-k ctrl-c",
+                "editor::AddLineComments",
+            ),
+            (
+                "keymaps/default-linux.json",
+                "keymaps/linux/vscode.json",
+                "ctrl-k ctrl-u",
+                "editor::RemoveLineComments",
+            ),
+            (
+                "keymaps/default-windows.json",
+                "keymaps/linux/vscode.json",
+                "ctrl-k ctrl-c",
+                "editor::AddLineComments",
+            ),
+            (
+                "keymaps/default-windows.json",
+                "keymaps/linux/vscode.json",
+                "ctrl-k ctrl-u",
+                "editor::RemoveLineComments",
+            ),
+        ] {
+            let bindings = base_keymap_bindings_for(
+                default,
+                overlay,
+                key,
+                "Workspace > Pane > Editor",
+                cx,
+            );
+            assert_eq!(
+                bindings.first().map(String::as_str),
+                Some(expected),
+                "{default} + {overlay}: {key}: {bindings:?}",
+            );
         }
     }
 
