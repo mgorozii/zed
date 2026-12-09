@@ -90,6 +90,18 @@ pub struct SelectToEndOfLine {
     pub(super) stop_at_soft_wraps: bool,
 }
 
+/// Completes the current simple statement using the active language grammar.
+#[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
+#[action(namespace = editor)]
+#[serde(deny_unknown_fields)]
+pub struct CompleteCurrentStatement;
+
+/// Opens the refactoring actions available for the current selection.
+#[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
+#[action(namespace = editor)]
+#[serde(deny_unknown_fields)]
+pub struct RefactorThis;
+
 /// Toggles the display of available code actions at the cursor position.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = editor)]
@@ -110,6 +122,7 @@ pub enum CodeActionSource {
     Indicator(DisplayRow),
     RunMenu(DisplayRow),
     QuickActionBar,
+    Refactor,
 }
 
 /// Confirms and accepts the currently selected completion suggestion.

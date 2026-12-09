@@ -80,6 +80,8 @@
   {
     "context": "Editor && mode == full",
     "bindings": {
+      "cmd-shift-enter": "editor::CompleteCurrentStatement",
+      "ctrl-t": "editor::RefactorThis",
       "cmd-f12": "outline::Toggle",
       "cmd-r": ["buffer_search::Deploy", { "replace_enabled": true }],
       "cmd-l": "go_to_line::Toggle",
@@ -144,7 +146,7 @@
       "cmd-shift-n": "file_finder::Toggle",
       "cmd-n": "project_symbols::Toggle",
       "cmd-shift-a": "command_palette::Toggle",
-      "shift shift": "command_palette::Toggle",
+      "shift shift": "command_palette::SearchEverywhere",
       "cmd-alt-o": "project_symbols::Toggle", // JetBrains: Go to Symbol
       "cmd-o": "project_symbols::Toggle", // JetBrains: Go to Class
       "cmd-1": "project_panel::ToggleFocus",

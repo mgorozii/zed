@@ -1,13 +1,13 @@
 # Keyboard shortcut compatibility audit
 
-Baseline: main at `9c4be0217f90527a842a388200f8ef0bd88dacdd`, 2026-12-09. The audit columns below retain baseline results; implemented changes are tracked in the first-batch section. Non-modal, US-QWERTY. M = macOS, L = Linux, W = Windows. IDEA W/L uses the documented Windows default as the starting target; native Linux variants and OS-reserved chords require separate validation. VS Code is the per-OS default. No user/extension overrides assumed.
+Baseline: main at `9c4be0217f90527a842a388200f8ef0bd88dacdd`, 2026-12-09. The audit columns below retain baseline results; implemented changes are tracked in the first-batch and P0 sections. Non-modal, US-QWERTY. M = macOS, L = Linux, W = Windows. IDEA W/L uses the documented Windows default as the starting target; native Linux variants and OS-reserved chords require separate validation. VS Code is the per-OS default. No user/extension overrides assumed.
 
 ## Sources
 
 - [JetBrains Top 15](https://blog.jetbrains.com/idea/2020/03/top-15-intellij-idea-shortcuts/), [Navigation shortcuts](https://blog.jetbrains.com/idea/2020/09/top-5-navigation-keyboard-shortcuts-in-intellij-idea-shortcuts/), [Editor tips](https://blog.jetbrains.com/idea/2020/08/editor-tips-and-tricks-in-intellij-idea/), [Underrated shortcuts](https://blog.jetbrains.com/idea/2022/10/top-underrated-shortcuts/).
 - [IDEA macOS default](https://www.jetbrains.com/help/idea/reference-keymap-mac-default.html), [IDEA Windows default](https://www.jetbrains.com/help/idea/reference-keymap-win-default.html).
 - [VS Code default reference](https://code.visualstudio.com/docs/reference/default-keybindings), [VS Code tips](https://code.visualstudio.com/docs/editing/getting-started/tips-and-tricks), [MDN tips](https://developer.mozilla.org/en-US/blog/vs-code-tips-tricks/).
-- Zed: [native keymaps and overlays](../../assets/keymaps), [keymap documentation](../src/key-bindings.md). Current declaration inventory for the three defaults, four overlays and two specific-override files: [bindings.tsv](bindings.tsv) (3,266 declarations, 628 distinct non-null action names after this batch). Baseline inventory: [initial snapshot](https://github.com/mgorozii/zed/blob/c9ffe474a535023d1ff8dc459a21cfc1e4452e56/docs/keymap-compatibility/bindings.tsv).
+- Zed: [native keymaps and overlays](../../assets/keymaps), [keymap documentation](../src/key-bindings.md). Current declaration inventory for the three defaults, four overlays and two specific-override files: [bindings.tsv](bindings.tsv) (3,272 declarations, 632 distinct non-null action names after the P0 batch). Baseline inventory: [initial snapshot](https://github.com/mgorozii/zed/blob/c9ffe474a535023d1ff8dc459a21cfc1e4452e56/docs/keymap-compatibility/bindings.tsv).
 
 ## Interpretation
 
@@ -206,3 +206,24 @@ Each candidate needs a verified upstream interaction and a Zed code/action audit
 6. Treat actual resolution as unverified until Rust tests and manual OS checks pass.
 
 Static baseline counts (per intent/profile/platform, including aliases): declared=478, partial=1, GAP=57, —=196, missing=66.
+
+## P0 implementation (stacked follow-up)
+
+| Intent | Action | macOS IDEA | Windows/Linux IDEA | Status |
+|---|---|---|---|---|
+| Search Everywhere | `command_palette::SearchEverywhere` | `shift shift` | `shift shift` | Implemented; runtime tests pending |
+| Complete Current Statement | `editor::CompleteCurrentStatement` | `cmd-shift-enter` | `ctrl-shift-enter` | Conservative single-line implementation; runtime tests pending |
+| Refactor This | `editor::RefactorThis` | `ctrl-t` | `ctrl-alt-shift-t` | LSP-backed; runtime tests pending |
+
+Search Everywhere unifies files, project symbols and available actions; shows recent files on an empty query; supports `f:`, `s:`, `a:` prefixes and category cycling with Tab. Find Action remains independent. Statement completion validates punctuation repairs against the active Tree-sitter grammar, moves to the next indented line, and is undoable in one transaction. It intentionally does not rewrite complex or multiline statements, repair unrelated syntax errors, or operate on unsupported grammars, selections, multicursors or injected excerpts. Refactor This requests LSP `refactor` kinds and excludes unrelated actions; available refactorings depend on the language server.
+
+Test-first commits: [search](https://github.com/mgorozii/zed/commit/6cb05860e22cc545ae77a19af5f6e3229c71024e), [refactoring](https://github.com/mgorozii/zed/commit/845aab5d6f664212beb33de11cd6d17f7e3abfb1), [statement completion](https://github.com/mgorozii/zed/commit/76370ea9acbb5a9845553784fce281ea2a771696).
+
+```sh
+cargo test --locked -p command_palette --lib test_search_everywhere
+cargo test --locked -p editor --lib test_complete_statement
+cargo test --locked -p editor --lib test_refactor_this
+cargo test --locked -p zed --lib test_keymap_compatibility_p0_workflows
+```
+
+The Rust suite has not been executed in the editing environment (no Rust toolchain or clone access). The inherited upstream workflow restricts its orchestration to the upstream repository owners; fork CI execution needs separate verification. Static keymap JSONC and inventory validation completed.

@@ -6301,6 +6301,126 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_keymap_compatibility_p0_workflows(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+
+        for (default, overlay, key, context, expected) in [
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/jetbrains.json",
+                "shift shift",
+                "Workspace > Pane > Editor mode=full",
+                "command_palette::SearchEverywhere",
+            ),
+            (
+                "keymaps/default-linux.json",
+                "keymaps/linux/jetbrains.json",
+                "shift shift",
+                "Workspace > Pane > Editor mode=full",
+                "command_palette::SearchEverywhere",
+            ),
+            (
+                "keymaps/default-windows.json",
+                "keymaps/linux/jetbrains.json",
+                "shift shift",
+                "Workspace > Pane > Editor mode=full",
+                "command_palette::SearchEverywhere",
+            ),
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/jetbrains.json",
+                "cmd-shift-enter",
+                "Workspace > Pane > Editor mode=full",
+                "editor::CompleteCurrentStatement",
+            ),
+            (
+                "keymaps/default-linux.json",
+                "keymaps/linux/jetbrains.json",
+                "ctrl-shift-enter",
+                "Workspace > Pane > Editor mode=full",
+                "editor::CompleteCurrentStatement",
+            ),
+            (
+                "keymaps/default-windows.json",
+                "keymaps/linux/jetbrains.json",
+                "ctrl-shift-enter",
+                "Workspace > Pane > Editor mode=full",
+                "editor::CompleteCurrentStatement",
+            ),
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/jetbrains.json",
+                "ctrl-t",
+                "Workspace > Pane > Editor mode=full",
+                "editor::RefactorThis",
+            ),
+            (
+                "keymaps/default-linux.json",
+                "keymaps/linux/jetbrains.json",
+                "ctrl-alt-shift-t",
+                "Workspace > Pane > Editor mode=full",
+                "editor::RefactorThis",
+            ),
+            (
+                "keymaps/default-windows.json",
+                "keymaps/linux/jetbrains.json",
+                "ctrl-alt-shift-t",
+                "Workspace > Pane > Editor mode=full",
+                "editor::RefactorThis",
+            ),
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/jetbrains.json",
+                "cmd-shift-a",
+                "Workspace > Pane > Editor mode=full",
+                "command_palette::Toggle",
+            ),
+            (
+                "keymaps/default-linux.json",
+                "keymaps/linux/jetbrains.json",
+                "ctrl-shift-a",
+                "Workspace > Pane > Editor mode=full",
+                "command_palette::Toggle",
+            ),
+            (
+                "keymaps/default-windows.json",
+                "keymaps/linux/jetbrains.json",
+                "ctrl-shift-a",
+                "Workspace > Pane > Editor mode=full",
+                "command_palette::Toggle",
+            ),
+            (
+                "keymaps/default-macos.json",
+                "keymaps/specific-overrides-macos.json",
+                "tab",
+                "Workspace > SearchEverywhere > Picker > Editor mode=single_line",
+                "command_palette::CycleSearchEverywhereCategory",
+            ),
+            (
+                "keymaps/default-linux.json",
+                "keymaps/specific-overrides.json",
+                "tab",
+                "Workspace > SearchEverywhere > Picker > Editor mode=single_line",
+                "command_palette::CycleSearchEverywhereCategory",
+            ),
+            (
+                "keymaps/default-windows.json",
+                "keymaps/specific-overrides.json",
+                "tab",
+                "Workspace > SearchEverywhere > Picker > Editor mode=single_line",
+                "command_palette::CycleSearchEverywhereCategory",
+            ),
+        ] {
+            let bindings = base_keymap_bindings_for(default, overlay, key, context, cx);
+            assert_eq!(
+                bindings.first().map(String::as_str),
+                Some(expected),
+                "{default} + {overlay}: {key} in {context}: {bindings:?}",
+            );
+        }
+    }
+
+    #[gpui::test]
     async fn test_base_keymap(cx: &mut gpui::TestAppContext) {
         let executor = cx.executor();
         let app_state = init_keymap_test(cx);

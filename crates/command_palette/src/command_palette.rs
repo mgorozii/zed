@@ -1,5 +1,6 @@
 mod command_palette_settings;
 mod persistence;
+mod search_everywhere;
 
 use std::{
     cmp::{self, Reverse},
@@ -82,6 +83,9 @@ impl CommandPalette {
     ) {
         workspace.register_action(|workspace, _: &Toggle, window, cx| {
             Self::toggle(workspace, "", window, cx)
+        });
+        workspace.register_action(|workspace, _: &search_everywhere::SearchEverywhere, window, cx| {
+            search_everywhere::SearchEverywhereModal::toggle(workspace, window, cx);
         });
     }
 
