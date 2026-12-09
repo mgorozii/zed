@@ -74,6 +74,8 @@
   {
     "context": "Editor && mode == full",
     "bindings": {
+      "ctrl-shift-enter": "editor::CompleteCurrentStatement",
+      "ctrl-alt-shift-t": "editor::RefactorThis",
       "ctrl-f12": "outline::Toggle",
       "ctrl-r": ["buffer_search::Deploy", { "replace_enabled": true }],
       "ctrl-e": "file_finder::Toggle",
@@ -134,7 +136,7 @@
       "ctrl-alt-n": "file_finder::Toggle",
       "ctrl-n": "project_symbols::Toggle",
       "ctrl-shift-a": "command_palette::Toggle",
-      "shift shift": "command_palette::Toggle",
+      "shift shift": "command_palette::SearchEverywhere",
       "ctrl-alt-shift-n": "project_symbols::Toggle",
       "alt-0": "git_panel::ToggleFocus",
       "alt-1": "project_panel::ToggleFocus",
