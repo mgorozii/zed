@@ -33,12 +33,29 @@ pub struct TimelineEntry {
     pub revision: Revision,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HistoryLabel {
+    pub scope: PathBuf,
+    pub name: String,
+    pub timestamp_nanos: u128,
+}
+
+impl HistoryLabel {
+    pub fn timestamp_label(&self) -> String {
+        timestamp_label(self.timestamp_nanos)
+    }
+}
+
+fn timestamp_label(timestamp: u128) -> String {
+    i128::try_from(timestamp).ok()
+        .and_then(|timestamp| time::OffsetDateTime::from_unix_timestamp_nanos(timestamp).ok())
+        .map(|timestamp| timestamp.to_string())
+        .unwrap_or_else(|| timestamp.to_string())
+}
+
 impl Revision {
     pub fn timestamp_label(&self) -> String {
-        i128::try_from(self.timestamp_nanos).ok()
-            .and_then(|timestamp| time::OffsetDateTime::from_unix_timestamp_nanos(timestamp).ok())
-            .map(|timestamp| timestamp.to_string())
-            .unwrap_or_else(|| self.timestamp_nanos.to_string())
+        timestamp_label(self.timestamp_nanos)
     }
 
     pub fn path(&self) -> &Path {
@@ -184,7 +201,7 @@ impl LocalHistory {
                     if !entry.file_type()?.is_file() { continue; }
                     let name = entry.file_name();
                     let Some(name) = name.to_str() else { continue; };
-                    let Some(stem) = name.strip_suffix(".snapshot").or_else(|| name.strip_suffix(".deleted")) else { continue; };
+                    let Some(stem) = name.strip_suffix(".snapshot").or_else(|| name.strip_suffix(".deleted")).or_else(|| name.strip_suffix(".label")) else { continue; };
                     let timestamp = stem.split_once('-').map_or(stem, |(timestamp, _)| timestamp);
                     if let Ok(timestamp) = timestamp.parse::<u128>() {
                         last = Some(last.map_or(timestamp, |last| last.max(timestamp)));
@@ -270,6 +287,100 @@ impl LocalHistory {
         Ok(())
     }
 
+    /// Persist a named marker in the same logical clock as file revisions.
+    pub fn put_label_at(&self, scope: &Path, name: &str, timestamp: u128) -> io::Result<HistoryLabel> {
+        let name = name.trim();
+        if name.is_empty() || name.len() > 1024 || !scope.is_absolute()
+            || scope.starts_with(&self.root)
+            || scope.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid history label"));
+        }
+        let _lock = self.lock()?;
+        let timestamp_nanos = self.reserve_timestamp(timestamp)?;
+        let label = HistoryLabel { scope: scope.to_owned(), name: name.to_owned(), timestamp_nanos };
+        let directory = self.root.join(".labels");
+        fs::create_dir_all(&directory)?;
+        let bytes = serde_json::to_vec(&label).map_err(io::Error::other)?;
+        let digest = Sha256::digest(&bytes);
+        let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
+        temporary.write_all(&bytes)?;
+        temporary.as_file().sync_all()?;
+        temporary.persist_noclobber(directory.join(format!("{timestamp_nanos:039}-{digest:x}.label")))
+            .map_err(|error| error.error)?;
+        Self::sync_directory(&directory)?;
+        Self::sync_directory(&self.root)?;
+        Ok(label)
+    }
+
+    pub async fn put_label(scope: PathBuf, name: String) -> io::Result<HistoryLabel> {
+        HistoryWriter::shared()?.label(scope, name).await
+    }
+
+    pub fn labels(&self, scope: &Path) -> io::Result<Vec<HistoryLabel>> {
+        let _lock = self.lock()?;
+        let directory = self.root.join(".labels");
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut labels = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() { continue; }
+            let name = entry.file_name();
+            let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".label")) else { continue; };
+            let Some((timestamp, digest)) = stem.split_once('-') else { continue; };
+            let bytes = fs::read(entry.path())?;
+            if format!("{:x}", Sha256::digest(&bytes)) != digest {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "history label checksum mismatch"));
+            }
+            let label: HistoryLabel = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            if timestamp.parse::<u128>().ok() != Some(label.timestamp_nanos) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "history label timestamp mismatch"));
+            }
+            if scope.starts_with(&label.scope) || label.scope.starts_with(scope) {
+                labels.push(label);
+            }
+        }
+        labels.sort_unstable_by_key(|label| std::cmp::Reverse(label.timestamp_nanos));
+        Ok(labels)
+    }
+
+    pub fn search(&self, scope: &Path, query: &str) -> io::Result<Vec<TimelineEntry>> {
+        let mut matches = Vec::new();
+        for entry in self.timeline(scope)? {
+            if entry.revision.is_deleted() { continue; }
+            if query.is_empty() || String::from_utf8(entry.revision.read()?)
+                .is_ok_and(|text| text.contains(query))
+            {
+                matches.push(entry);
+            }
+        }
+        Ok(matches)
+    }
+
+    /// Build a shareable patch for two recorded scope states.
+    pub fn patch_between(&self, scope: &Path, before: u128, after: u128) -> io::Result<String> {
+        let before = self.state_at(scope, before)?;
+        let after = self.state_at(scope, after)?;
+        let paths = before.keys().chain(after.keys()).collect::<std::collections::BTreeSet<_>>();
+        let mut patch = String::new();
+        for path in paths {
+            let relative = path.strip_prefix(scope).map_err(io::Error::other)?;
+            let relative = if relative.as_os_str().is_empty() {
+                Path::new(path.file_name().ok_or_else(|| io::Error::other("invalid patch filename"))?)
+            } else { relative };
+            let name = relative.components().map(|component| component.as_os_str().to_str().ok_or_else(|| io::Error::other("non-UTF-8 patch path")))
+                .collect::<io::Result<Vec<_>>>()?.join("/");
+            let old = before.get(path).map(Revision::read).transpose()?;
+            let new = after.get(path).map(Revision::read).transpose()?;
+            patch.push_str(&history_patch(&name, old.as_deref(), new.as_deref())?);
+        }
+        Ok(patch)
+    }
+
     /// Includes the specified file or every tracked descendant of a directory.
     /// Paths are compared component-wise, so "src" never matches "src-other".
     pub fn timeline(&self, scope: &Path) -> io::Result<Vec<TimelineEntry>> {
@@ -333,6 +444,50 @@ impl LocalHistory {
         }
         Ok(temporary.keep())
     }
+}
+
+/// Standard UTF-8 unified patch; absent files are distinct from empty files.
+/// Quote paths using Git's C-style byte escaping for interoperable patches.
+pub fn history_patch(name: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> io::Result<String> {
+    if name.is_empty() || name.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+        || name.contains('\\') || name.chars().any(|c| c.is_control())
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid patch path"));
+    }
+    if before == after { return Ok(String::new()); }
+    fn quoted(prefix: &str, name: &str) -> String {
+        let path = format!("{prefix}/{name}");
+        if path.bytes().all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\') {
+            return path;
+        }
+        let mut quoted = String::from("\"");
+        for byte in path.bytes() {
+            match byte {
+                b'"' | b'\\' => { quoted.push('\\'); quoted.push(byte as char); }
+                0x20..=0x7e => quoted.push(byte as char),
+                _ => quoted.push_str(&format!("\\{byte:03o}")),
+            }
+        }
+        quoted.push('"');
+        quoted
+    }
+    let old_text = std::str::from_utf8(before.unwrap_or_default()).map_err(io::Error::other)?;
+    let new_text = std::str::from_utf8(after.unwrap_or_default()).map_err(io::Error::other)?;
+    if old_text.contains('\0') || new_text.contains('\0') {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "binary patch unsupported"));
+    }
+    let a = quoted("a", name);
+    let b = quoted("b", name);
+    let mut result = format!("diff --git {a} {b}\n");
+    if before.is_none() { result.push_str("new file mode 100644\n"); }
+    if after.is_none() { result.push_str("deleted file mode 100644\n"); }
+    if old_text != new_text {
+        let patch = language::local_history_patch(old_text, new_text);
+        let hunks = patch.splitn(3, '\n').nth(2).ok_or_else(|| io::Error::other("invalid generated patch"))?;
+        result.push_str(&format!("--- {}\n+++ {}\n", if before.is_some() { &a } else { "/dev/null" }, if after.is_some() { &b } else { "/dev/null" }));
+        result.push_str(hunks);
+    }
+    Ok(result)
 }
 
 /// Check scope membership and reject symbolic links below the worktree root.
@@ -399,6 +554,7 @@ struct PendingRevision {
 enum HistoryCommand {
     Record(PendingRevision),
     Disk(PathBuf, u128, bool),
+    Label(PathBuf, String, oneshot::Sender<io::Result<HistoryLabel>>),
     Flush(oneshot::Sender<io::Result<()>>),
 }
 
@@ -454,6 +610,15 @@ impl HistoryWriter {
                                 failure = Some(error);
                             }
                         }
+                        HistoryCommand::Label(scope, name, done) => {
+                            let result = if let Some(error) = &failure {
+                                Err(io::Error::other(format!("earlier history write failed: {error}")))
+                            } else {
+                                let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+                                history.put_label_at(&scope, &name, timestamp)
+                            };
+                            let _ = done.send(result);
+                        }
                         HistoryCommand::Flush(done) => {
                             let _ = done.send(failure.take().map_or(Ok(()), Err));
                         }
@@ -486,6 +651,13 @@ impl HistoryWriter {
         if self.sender.send(HistoryCommand::Disk(path, timestamp, deleted)).is_err() {
             log::error!("Local history worker has stopped");
         }
+    }
+
+    async fn label(&self, scope: PathBuf, name: String) -> io::Result<HistoryLabel> {
+        let (done, completion) = oneshot::channel();
+        self.sender.send(HistoryCommand::Label(scope, name, done))
+            .map_err(|_| io::Error::other("local history worker has stopped"))?;
+        completion.await.map_err(|_| io::Error::other("local history worker has stopped"))?
     }
 
     pub(crate) async fn flush(&self) -> io::Result<()> {
