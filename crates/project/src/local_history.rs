@@ -817,6 +817,35 @@ pub fn read_live_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct HistoryHunk {
+    pub current_rows: std::ops::Range<u32>,
+    pub historical_rows: std::ops::Range<u32>,
+    pub current_bytes: std::ops::Range<usize>,
+    pub historical_bytes: std::ops::Range<usize>,
+}
+
+/// Return line-level changes with byte ranges in both original texts.
+/// No padding is inserted into the source text; UI alignment is presentation-only.
+pub fn history_hunks(current: &str, historical: &str) -> Vec<HistoryHunk> {
+    fn offsets(text: &str) -> Vec<usize> {
+        let mut offsets = vec![0];
+        let mut offset = 0;
+        for line in text.split_inclusive('\n') {
+            offset += line.len();
+            offsets.push(offset);
+        }
+        offsets
+    }
+    let current_offsets = offsets(current);
+    let historical_offsets = offsets(historical);
+    language::line_diff(current, historical).into_iter().map(|(current_rows, historical_rows)| {
+        let current_bytes = current_offsets[current_rows.start as usize]..current_offsets[current_rows.end as usize];
+        let historical_bytes = historical_offsets[historical_rows.start as usize]..historical_offsets[historical_rows.end as usize];
+        HistoryHunk { current_rows, historical_rows, current_bytes, historical_bytes }
+    }).collect()
+}
+
 /// Apply one selected historical edit only if the preview still matches.
 pub fn restore_fragment(
     expected: &str,
