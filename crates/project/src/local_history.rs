@@ -40,6 +40,13 @@ pub struct HistoryLabel {
     pub timestamp_nanos: u128,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HistoryMove {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub timestamp_nanos: u128,
+}
+
 impl HistoryLabel {
     pub fn timestamp_label(&self) -> String {
         timestamp_label(self.timestamp_nanos)
@@ -201,7 +208,7 @@ impl LocalHistory {
                     if !entry.file_type()?.is_file() { continue; }
                     let name = entry.file_name();
                     let Some(name) = name.to_str() else { continue; };
-                    let Some(stem) = name.strip_suffix(".snapshot").or_else(|| name.strip_suffix(".deleted")).or_else(|| name.strip_suffix(".label")) else { continue; };
+                    let Some(stem) = name.strip_suffix(".snapshot").or_else(|| name.strip_suffix(".deleted")).or_else(|| name.strip_suffix(".label")).or_else(|| name.strip_suffix(".move")) else { continue; };
                     let timestamp = stem.split_once('-').map_or(stem, |(timestamp, _)| timestamp);
                     if let Ok(timestamp) = timestamp.parse::<u128>() {
                         last = Some(last.map_or(timestamp, |last| last.max(timestamp)));
@@ -348,6 +355,99 @@ impl LocalHistory {
         Ok(labels)
     }
 
+    /// Record a successful project rename/move. Prefix mapping also links
+    /// descendant histories when a directory is renamed.
+    pub fn record_move_at(&self, from: &Path, to: &Path, timestamp: u128) -> io::Result<()> {
+        if from == to { return Ok(()); }
+        for path in [from, to] {
+            if !path.is_absolute() || path.starts_with(&self.root)
+                || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid move path"));
+            }
+        }
+        let _lock = self.lock()?;
+        let timestamp_nanos = self.reserve_timestamp(timestamp)?;
+        let movement = HistoryMove { from: from.to_owned(), to: to.to_owned(), timestamp_nanos };
+        let directory = self.root.join(".moves");
+        fs::create_dir_all(&directory)?;
+        let bytes = serde_json::to_vec(&movement).map_err(io::Error::other)?;
+        let digest = Sha256::digest(&bytes);
+        let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
+        temporary.write_all(&bytes)?;
+        temporary.as_file().sync_all()?;
+        temporary.persist_noclobber(directory.join(format!("{timestamp_nanos:039}-{digest:x}.move")))
+            .map_err(|error| error.error)?;
+        Self::sync_directory(&directory)?;
+        Self::sync_directory(&self.root)?;
+        Ok(())
+    }
+
+    fn moves_locked(&self) -> io::Result<Vec<HistoryMove>> {
+        let entries = match fs::read_dir(self.root.join(".moves")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut moves = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() { continue; }
+            let name = entry.file_name();
+            let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".move")) else { continue; };
+            let Some((timestamp, digest)) = stem.split_once('-') else { continue; };
+            let bytes = fs::read(entry.path())?;
+            if format!("{:x}", Sha256::digest(&bytes)) != digest {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "history move checksum mismatch"));
+            }
+            let movement: HistoryMove = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            if timestamp.parse::<u128>().ok() != Some(movement.timestamp_nanos) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "history move timestamp mismatch"));
+            }
+            moves.push(movement);
+        }
+        moves.sort_unstable_by_key(|movement| std::cmp::Reverse(movement.timestamp_nanos));
+        Ok(moves)
+    }
+
+    /// Follow inbound moves backwards. A recorded delete/recreate after a
+    /// move breaks lineage so a different file cannot inherit old content.
+    /// Directory/PIT history continues to use the original historical paths.
+    pub fn file_timeline(&self, path: &Path) -> io::Result<Vec<TimelineEntry>> {
+        let _lock = self.lock()?;
+        let moves = self.moves_locked()?;
+        let mut current = path.to_owned();
+        let mut upper = u128::MAX;
+        let mut entries = Vec::new();
+        loop {
+            let revisions = self.revisions(&current)?.into_iter()
+                .filter(|revision| revision.timestamp_nanos <= upper).collect::<Vec<_>>();
+            let last_live = revisions.iter().rev().find(|revision| !revision.is_deleted()).map(|revision| revision.timestamp_nanos);
+            let prior_deletion = last_live.and_then(|last_live| revisions.iter().rev()
+                .find(|revision| revision.is_deleted() && revision.timestamp_nanos < last_live)
+                .map(|revision| revision.timestamp_nanos));
+            let inbound = moves.iter().find_map(|movement| {
+                if movement.timestamp_nanos >= upper || prior_deletion.is_some_and(|deleted| deleted > movement.timestamp_nanos) {
+                    return None;
+                }
+                let suffix = current.strip_prefix(&movement.to).ok()?;
+                let previous = if suffix.as_os_str().is_empty() { movement.from.clone() } else { movement.from.join(suffix) };
+                Some((previous, movement.timestamp_nanos))
+            });
+            for revision in revisions {
+                if inbound.is_some() && prior_deletion.is_some_and(|deleted| revision.timestamp_nanos <= deleted) {
+                    continue;
+                }
+                entries.push(TimelineEntry { source: current.clone(), revision });
+            }
+            let Some((previous, timestamp)) = inbound else { break; };
+            current = previous;
+            upper = timestamp;
+        }
+        entries.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.revision.timestamp_nanos));
+        Ok(entries)
+    }
+
     pub fn search(&self, scope: &Path, query: &str) -> io::Result<Vec<TimelineEntry>> {
         let mut matches = Vec::new();
         for entry in self.timeline(scope)? {
@@ -384,6 +484,10 @@ impl LocalHistory {
     /// Includes the specified file or every tracked descendant of a directory.
     /// Paths are compared component-wise, so "src" never matches "src-other".
     pub fn timeline(&self, scope: &Path) -> io::Result<Vec<TimelineEntry>> {
+        self.timeline_for_scopes(&[scope.to_owned()])
+    }
+
+    pub fn timeline_for_scopes(&self, scopes: &[PathBuf]) -> io::Result<Vec<TimelineEntry>> {
         let _lock = self.lock()?;
         let mut timeline = Vec::new();
         for entry in fs::read_dir(&self.root)? {
@@ -400,7 +504,7 @@ impl LocalHistory {
             {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid history source index"));
             }
-            if source.starts_with(scope) {
+            if scopes.iter().any(|scope| source.starts_with(scope)) {
                 timeline.extend(self.revisions(&source)?.into_iter().map(|revision| TimelineEntry {
                     source: source.clone(), revision,
                 }));
@@ -411,8 +515,12 @@ impl LocalHistory {
     }
 
     pub fn state_at(&self, scope: &Path, timestamp: u128) -> io::Result<BTreeMap<PathBuf, Revision>> {
+        self.state_at_scopes(&[scope.to_owned()], timestamp)
+    }
+
+    pub fn state_at_scopes(&self, scopes: &[PathBuf], timestamp: u128) -> io::Result<BTreeMap<PathBuf, Revision>> {
         let mut states = BTreeMap::new();
-        for entry in self.timeline(scope)?.into_iter().rev() {
+        for entry in self.timeline_for_scopes(scopes)?.into_iter().rev() {
             if entry.revision.timestamp_nanos > timestamp { continue; }
             if entry.revision.deleted {
                 states.remove(&entry.source);
@@ -426,7 +534,11 @@ impl LocalHistory {
     /// Materialize a tracked point in time into a fresh private directory.
     /// Never overwrite live files. Failed or corrupt exports are removed.
     pub fn export_at(&self, scope: &Path, timestamp: u128, parent: &Path) -> io::Result<PathBuf> {
-        let states = self.state_at(scope, timestamp)?;
+        self.export_scopes_at(scope, &[scope.to_owned()], timestamp, parent)
+    }
+
+    pub fn export_scopes_at(&self, scope: &Path, scopes: &[PathBuf], timestamp: u128, parent: &Path) -> io::Result<PathBuf> {
+        let states = self.state_at_scopes(scopes, timestamp)?;
         let temporary = tempfile::Builder::new().prefix("zed-local-history-").tempdir_in(parent)?;
         for (source, revision) in states {
             let mut relative = source.strip_prefix(scope).map_err(io::Error::other)?;
@@ -555,6 +667,7 @@ enum HistoryCommand {
     Record(PendingRevision),
     Disk(PathBuf, u128, bool),
     Label(PathBuf, String, oneshot::Sender<io::Result<HistoryLabel>>),
+    Move(PathBuf, PathBuf),
     Flush(oneshot::Sender<io::Result<()>>),
 }
 
@@ -610,6 +723,13 @@ impl HistoryWriter {
                                 failure = Some(error);
                             }
                         }
+                        HistoryCommand::Move(from, to) => {
+                            let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+                            if let Err(error) = history.record_move_at(&from, &to, timestamp) {
+                                log::error!("Failed to record local history move: {error}");
+                                failure = Some(error);
+                            }
+                        }
                         HistoryCommand::Label(scope, name, done) => {
                             let result = if let Some(error) = &failure {
                                 Err(io::Error::other(format!("earlier history write failed: {error}")))
@@ -649,6 +769,12 @@ impl HistoryWriter {
     pub(crate) fn record_disk(&self, path: PathBuf, deleted: bool) {
         let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         if self.sender.send(HistoryCommand::Disk(path, timestamp, deleted)).is_err() {
+            log::error!("Local history worker has stopped");
+        }
+    }
+
+    pub(crate) fn record_move(&self, from: PathBuf, to: PathBuf) {
+        if self.sender.send(HistoryCommand::Move(from, to)).is_err() {
             log::error!("Local history worker has stopped");
         }
     }
