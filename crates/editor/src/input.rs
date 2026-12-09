@@ -2,6 +2,13 @@ use super::*;
 
 const ORDERED_LIST_MAX_MARKER_LEN: usize = 16;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineCommentMode {
+    Toggle,
+    Add,
+    Remove,
+}
+
 impl Editor {
     pub fn set_input_enabled(&mut self, input_enabled: bool) {
         self.input_enabled = input_enabled;
@@ -1409,6 +1416,50 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.comment_lines(action, LineCommentMode::Toggle, window, cx);
+    }
+
+    pub fn add_line_comments(
+        &mut self,
+        _: &AddLineComments,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.comment_lines(
+            &ToggleComments {
+                comment_empty_lines: false,
+                ..Default::default()
+            },
+            LineCommentMode::Add,
+            window,
+            cx,
+        );
+    }
+
+    pub fn remove_line_comments(
+        &mut self,
+        _: &RemoveLineComments,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.comment_lines(
+            &ToggleComments {
+                comment_empty_lines: false,
+                ..Default::default()
+            },
+            LineCommentMode::Remove,
+            window,
+            cx,
+        );
+    }
+
+    fn comment_lines(
+        &mut self,
+        action: &ToggleComments,
+        mode: LineCommentMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.read_only(cx) {
             return;
         }
@@ -1559,7 +1610,8 @@ impl Editor {
 
                     for row in start_row.0..=end_row.0 {
                         let row = MultiBufferRow(row);
-                        let is_blank = start_row < end_row && snapshot.is_line_blank(row);
+                        let is_blank = (mode != LineCommentMode::Toggle || start_row < end_row)
+                            && snapshot.is_line_blank(row);
                         if !comment_empty_lines && is_blank {
                             continue;
                         }
@@ -1598,14 +1650,20 @@ impl Editor {
                         selection_edit_ranges.push(prefix_range);
                     }
 
-                    // Remove markers only when at least one row was counted as commented
-                    // and none were counted as uncommented.
-                    let should_uncomment = uncommented_lines == 0 && commented_lines > 0;
+                    // Toggle removes markers only for an entirely commented selection.
+                    // Forced removal also works for mixed selections; forced addition
+                    // adds another marker even when every selected line is commented.
+                    let should_uncomment = match mode {
+                        LineCommentMode::Toggle => uncommented_lines == 0 && commented_lines > 0,
+                        LineCommentMode::Add => false,
+                        LineCommentMode::Remove => true,
+                    };
 
                     if should_uncomment {
                         edits.extend(
                             selection_edit_ranges
                                 .iter()
+                                .filter(|range| mode == LineCommentMode::Toggle || !range.is_empty())
                                 .cloned()
                                 .map(|range| (range, empty_str.clone())),
                         );
@@ -3130,5 +3188,54 @@ impl EntityInputHandler for Editor {
 
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
         self.expects_character_input
+    }
+}
+
+
+#[cfg(test)]
+mod line_comment_compatibility_tests {
+    use super::*;
+    use crate::{editor_tests::init_test, test::editor_test_context::EditorTestContext};
+    use gpui::TestAppContext;
+    use language::LanguageConfig;
+
+    #[gpui::test]
+    async fn test_force_add_and_remove_line_comments(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        let mut cx = EditorTestContext::new(cx).await;
+        let language = Arc::new(Language::new(
+            LanguageConfig {
+                line_comments: vec!["// ".into()],
+                ..Default::default()
+            },
+            Some(tree_sitter_rust::LANGUAGE.into()),
+        ));
+        cx.update_buffer(|buffer, cx| buffer.set_language(Some(language), cx));
+
+        // Force-add must add another prefix even when every line is already
+        // commented, and must not add markers to intervening empty lines.
+        cx.set_state("«// a();\n\n// b();ˇ»");
+        cx.update_editor(|e, window, cx| e.add_line_comments(&AddLineComments, window, cx));
+        assert_eq!(cx.buffer_text(), "// // a();\n\n// // b();");
+        cx.update_editor(|e, window, cx| e.remove_line_comments(&RemoveLineComments, window, cx));
+        assert_eq!(cx.buffer_text(), "// a();\n\n// b();");
+
+        // Force-remove must remove a prefix from commented lines in a mixed
+        // selection, without adding one to the uncommented lines.
+        cx.set_state("«// a();\nb();\n\n// c();ˇ»");
+        cx.update_editor(|e, window, cx| e.remove_line_comments(&RemoveLineComments, window, cx));
+        assert_eq!(cx.buffer_text(), "a();\nb();\n\nc();");
+        cx.update_editor(|e, window, cx| e.remove_line_comments(&RemoveLineComments, window, cx));
+        assert_eq!(cx.buffer_text(), "a();\nb();\n\nc();");
+
+        // The ordinary toggle must retain its old behavior.
+        cx.set_state("«// a();\n// b();ˇ»");
+        cx.update_editor(|e, window, cx| e.toggle_comments(&ToggleComments::default(), window, cx));
+        assert_eq!(cx.buffer_text(), "a();\nb();");
+
+        // A selection ending at column zero excludes that final line.
+        cx.set_state("«a();\nˇ»b();");
+        cx.update_editor(|e, window, cx| e.add_line_comments(&AddLineComments, window, cx));
+        assert_eq!(cx.buffer_text(), "// a();\nb();");
     }
 }

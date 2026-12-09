@@ -6,7 +6,11 @@
   {
     "context": "Editor",
     "use_key_equivalents": true,
+    "unbind": {
+      "shift-f12": "editor::GoToImplementation",
+    },
     "bindings": {
+      "shift-f12": "editor::FindAllReferences", // Go to References
       "shift-alt-f": "editor::Format", // Format Document
       "cmd-k cmd-f": "editor::FormatSelections", // Format Selection
       "shift-alt-i": "editor::SplitSelectionIntoLines", // Insert cursor at end of each line selected
@@ -14,7 +18,8 @@
       "cmd-shift-space": "editor::ShowSignatureHelp", // Trigger Parameter Hints
       "ctrl-shift-cmd-right": "editor::SelectLargerSyntaxNode", // Expand AST Selection
       "ctrl-shift-cmd-left": "editor::SelectSmallerSyntaxNode", // Shrink AST Selection
-      "cmd-k cmd-c": ["editor::ToggleComments", { "advance_downwards": false, "comment_empty_lines": false }], // Add Line Comment (closest analog)
+      "cmd-k cmd-c": "editor::AddLineComments", // Add Line Comment
+      "cmd-k cmd-u": "editor::RemoveLineComments", // Remove Line Comment
       "cmd-/": ["editor::ToggleComments", { "advance_downwards": false, "comment_empty_lines": false }],
       "cmd-k f12": "editor::GoToDefinitionSplit", // Open Definition to the Side
     },
@@ -55,6 +60,7 @@
     "context": "Workspace",
     "use_key_equivalents": true,
     "bindings": {
+      "f1": "command_palette::Toggle", // Show All Commands
       "f5": "debugger::Start", // Start Debugging
       "ctrl-cmd-i": "agent::ToggleFocus", // Open Chat
     },

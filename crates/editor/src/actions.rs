@@ -166,6 +166,18 @@ impl Default for ToggleComments {
     }
 }
 
+/// Adds another line comment marker to each selected line, without toggling.
+#[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
+#[action(namespace = editor)]
+#[serde(deny_unknown_fields)]
+pub struct AddLineComments;
+
+/// Removes one line comment marker from each commented selected line.
+#[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
+#[action(namespace = editor)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveLineComments;
+
 /// Toggles block comment markers for the selected text.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = editor)]

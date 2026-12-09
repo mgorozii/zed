@@ -6,14 +6,19 @@
   {
     "context": "Editor",
     "use_key_equivalents": true,
+    "unbind": {
+      "shift-f12": "editor::GoToImplementation",
+    },
     "bindings": {
+      "shift-f12": "editor::FindAllReferences", // Go to References
       "shift-alt-f": "editor::Format", // Format Document (Windows-style; Linux `ctrl-shift-i` is a Zed default already)
       "ctrl-k ctrl-f": "editor::FormatSelections", // Format Selection
       "shift-alt-i": "editor::SplitSelectionIntoLines", // Insert cursor at end of each line selected
       "alt-z": "editor::ToggleSoftWrap", // Toggle Word Wrap
       "ctrl-shift-space": "editor::ShowSignatureHelp", // Trigger Parameter Hints
       "ctrl-shift-a": "editor::ToggleBlockComments", // Toggle Block Comment
-      "ctrl-k ctrl-c": ["editor::ToggleComments", { "advance_downwards": false, "comment_empty_lines": false }], // Add Line Comment
+      "ctrl-k ctrl-c": "editor::AddLineComments", // Add Line Comment
+      "ctrl-k ctrl-u": "editor::RemoveLineComments", // Remove Line Comment
       "ctrl-/": ["editor::ToggleComments", { "advance_downwards": false, "comment_empty_lines": false }],
       "ctrl-k f12": "editor::GoToDefinitionSplit", // Open Definition to the Side
     },
