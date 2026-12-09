@@ -86,6 +86,8 @@ struct HistoryView {
     compare_to: Option<TimelineEntry>,
     search_input: Entity<Editor>,
     label_input: Entity<Editor>,
+    retention_input: Entity<Editor>,
+    patch_base: Option<u128>,
     preview: Option<Preview>,
     old_editor: Entity<Editor>,
     current_editor: Entity<Editor>,
@@ -117,6 +119,12 @@ impl HistoryView {
                 editor.set_placeholder_text("Name a checkpoint", window, cx);
                 editor
             }),
+            retention_input: cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text("Unlimited", window, cx);
+                editor
+            }),
+            patch_base: None,
             preview: None,
             old_editor: Self::preview_editor(window, cx),
             current_editor: Self::preview_editor(window, cx),
@@ -211,13 +219,14 @@ impl HistoryView {
                         entries = filtered;
                     }
                     let labels = history.labels(&scope)?.into_iter().filter(|label| scopes.iter().any(|scope| scope.starts_with(&label.scope) || label.scope.starts_with(scope))).collect();
-                    Ok::<_, std::io::Error>((entries, labels))
+                    Ok::<_, std::io::Error>((entries, labels, history.retention_days()?))
                 }).await
             }.await;
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
-                    Ok((entries, labels)) => {
+                    Ok((entries, labels, retention)) => {
+                        this.retention_input.update(cx, |editor, cx| editor.set_text(retention.map(|days| days.to_string()).unwrap_or_default(), window, cx));
                         this.entries = entries;
                         this.labels = labels;
                         this.selected = None;
@@ -295,6 +304,93 @@ impl HistoryView {
         cx.notify();
     }
 
+    fn configure_retention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy { return; }
+        let value = self.retention_input.read(cx).text(cx);
+        let days = if value.trim().is_empty() {
+            None
+        } else {
+            match value.trim().parse::<u32>() {
+                Ok(days) => Some(days),
+                Err(_) => {
+                    self.status = "Enter a nonnegative number of days, or leave empty for unlimited retention".into();
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        let confirmation = window.prompt(
+            PromptLevel::Info,
+            "Change Local History retention for all local projects?",
+            Some(match days {
+                None => "All available revisions will be retained indefinitely.",
+                Some(0) => "Automatic capture will stop. Existing history and explicit recovery backups will be kept.",
+                Some(_) => "Expired revisions and labels will be permanently pruned. One older per-file anchor is retained to reconstruct the cutoff state.",
+            }),
+            &["Apply", "Cancel"], cx,
+        );
+        self.busy = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = async {
+                if confirmation.await != Ok(0) { return Ok::<_, std::io::Error>(None); }
+                LocalHistory::flush_pending().await?;
+                cx.background_spawn(async move {
+                    let history = LocalHistory::default_location();
+                    history.set_retention_days(days)?;
+                    history.prune_expired().map(Some)
+                }).await
+            }.await;
+            this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Ok(Some(_)) => this.refresh(window, cx),
+                    Ok(None) => this.status = "Retention change canceled".into(),
+                    Err(error) => this.status = format!("Could not change retention: {error}"),
+                }
+                cx.notify();
+            }).ok();
+        }).detach();
+        cx.notify();
+    }
+
+    fn export_scope_patch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy { return; }
+        let (Some(before), Some(after)) = (self.patch_base, self.selected_timestamp()) else { return };
+        let scope = self.scope.clone();
+        let scopes = self.scopes.clone();
+        let file_scope = self.file_scope;
+        let parent = self.project.read(cx).find_worktree(&scope, cx).map(|(worktree, _)| worktree.read(cx).abs_path().to_path_buf()).unwrap_or_else(|| scope.clone());
+        let picker = cx.prompt_for_new_path(&parent, Some("local-history-scope.patch"));
+        self.busy = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = async {
+                let Some(destination) = picker.await?? else { return Ok::<_, anyhow::Error>(None); };
+                LocalHistory::flush_pending().await?;
+                cx.background_spawn(async move {
+                    let history = LocalHistory::default_location();
+                    let patch = if file_scope {
+                        history.patch_states(&scope, history.file_state_at(&scope, before)?, history.file_state_at(&scope, after)?)?
+                    } else {
+                        history.patch_between_scopes(&scope, &scopes, before, after)?
+                    };
+                    if patch.is_empty() { return Err(std::io::Error::other("No changes to export")); }
+                    save_patch(&destination, &patch)?;
+                    Ok(destination)
+                }).await.map(Some).map_err(anyhow::Error::from)
+            }.await;
+            this.update_in(cx, |this, _, cx| {
+                this.busy = false;
+                this.status = match result {
+                    Ok(Some(path)) => format!("Patch saved: {}", path.display()),
+                    Ok(None) => "Patch export canceled".into(),
+                    Err(error) => format!("Patch export failed: {error}"),
+                };
+                cx.notify();
+            }).ok();
+        }).detach();
+        cx.notify();
+    }
+
     fn compare_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy { return; }
         let Some(index) = self.selected else { return };
@@ -329,13 +425,9 @@ impl HistoryView {
             let result = async {
                 let Some(destination) = picker.await?? else { return Ok::<_, anyhow::Error>(None); };
                 cx.background_spawn(async move {
-                    use std::io::Write;
                     let patch = history_patch(&filename, old.as_deref(), new.as_deref())?;
                     if patch.is_empty() { return Err(std::io::Error::other("No changes to export")); }
-                    // Never overwrite an existing file without a separate confirmation.
-                    let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&destination)?;
-                    file.write_all(patch.as_bytes())?;
-                    file.sync_all()?;
+                    save_patch(&destination, &patch)?;
                     Ok(destination)
                 }).await.map(Some).map_err(anyhow::Error::from)
             }.await;
@@ -519,8 +611,7 @@ impl HistoryView {
                         if let Some(bytes) = &disk { history.checkpoint(&source, bytes)?; }
                         if let Some(live) = live { history.checkpoint(&source, live.as_bytes())?; }
                         if disk.is_none() {
-                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-                            history.record_deleted(&source, now)?;
+                            history.checkpoint_absent(&source)?;
                         }
                     }
                     Ok(())
@@ -725,6 +816,17 @@ impl HistoryView {
     }
 }
 
+fn save_patch(destination: &std::path::Path, patch: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    // Atomic no-clobber publication; do not leave a partial patch on failure.
+    let parent = destination.parent().ok_or_else(|| std::io::Error::other("Patch needs a parent folder"))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(patch.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    temporary.persist_noclobber(destination).map_err(|error| error.error)?;
+    Ok(())
+}
+
 fn recovery_path(
     project: &Entity<Project>,
     source: &std::path::Path,
@@ -761,6 +863,16 @@ impl Render for HistoryView {
                 .child(Button::new("search", "Search").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))))
                 .child(div().flex_1().min_w_0().child(self.label_input.clone()))
                 .child(Button::new("put-label", "Put label").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.put_label(window, cx)))))
+            .child(h_flex().p_2().gap_2()
+                .child(Label::new("Retention (calendar days; 0 = off)"))
+                .child(div().w(gpui::px(100.)).child(self.retention_input.clone()))
+                .child(Button::new("retention", "Apply").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.configure_retention(window, cx))))
+                .child(Button::new("pin-patch", if self.patch_base.is_some() { "Clear patch base" } else { "Pin patch base" })
+                    .disabled(self.busy || (!has_timestamp && self.patch_base.is_none())).on_click(cx.listener(|this, _, _, cx| {
+                        this.patch_base = if this.patch_base.is_some() { None } else { this.selected_timestamp() };
+                        cx.notify();
+                    })))
+                .child(Button::new("scope-patch", "Export scope patch…").disabled(self.busy || !has_timestamp || self.patch_base.is_none()).on_click(cx.listener(|this, _, window, cx| this.export_scope_patch(window, cx)))))
             .child(h_flex().flex_1().min_h_0().overflow_hidden()
                 .child(v_flex().w(gpui::px(330.)).h_full().border_r_1().border_color(border)
                     .child(Label::new("Revision timeline"))
