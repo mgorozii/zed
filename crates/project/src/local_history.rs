@@ -593,8 +593,16 @@ impl LocalHistory {
 
     /// Build a shareable patch for two recorded scope states.
     pub fn patch_between(&self, scope: &Path, before: u128, after: u128) -> io::Result<String> {
-        let before = self.state_at(scope, before)?;
-        let after = self.state_at(scope, after)?;
+        self.patch_between_scopes(scope, &[scope.to_owned()], before, after)
+    }
+
+    pub fn patch_between_scopes(&self, scope: &Path, scopes: &[PathBuf], before: u128, after: u128) -> io::Result<String> {
+        let before = self.state_at_scopes(scopes, before)?;
+        let after = self.state_at_scopes(scopes, after)?;
+        self.patch_states(scope, before, after)
+    }
+
+    pub fn patch_states(&self, scope: &Path, before: BTreeMap<PathBuf, Revision>, after: BTreeMap<PathBuf, Revision>) -> io::Result<String> {
         let paths = before.keys().chain(after.keys()).collect::<std::collections::BTreeSet<_>>();
         let mut patch = String::new();
         for path in paths {
