@@ -1,13 +1,16 @@
 //! Native window for browsing and recovering persistent local history.
 
-use crate::Editor;
+use crate::{
+    Editor, EditorEvent, MultiBufferOffset, RowHighlightOptions,
+    display_map::{BlockPlacement, BlockProperties, BlockStyle, CustomBlockId},
+};
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, Entity, Render, PromptLevel, TaskExt as _,
     Window, WindowOptions, TitlebarOptions, PathPromptOptions, div, prelude::*,
 };
 use language::{Buffer, Capability};
-use project::{Project, ProjectPath, local_history::{HistoryLabel, LocalHistory, TimelineEntry, history_patch, read_live_file, restore_fragment, save_history_patch, validate_recovery_target}};
-use std::{path::PathBuf, sync::Arc, ops::Range};
+use project::{Project, ProjectPath, local_history::{HistoryHunk, HistoryLabel, LocalHistory, TimelineEntry, history_hunks, history_patch, read_live_file, restore_fragment, save_history_patch, validate_recovery_target}};
+use std::{path::PathBuf, sync::Arc};
 use ui::{Button, Label, prelude::*};
 
 pub fn open(scope: PathBuf, project: Entity<Project>, cx: &mut App) {
@@ -47,13 +50,15 @@ pub fn open_paths(paths: Vec<(PathBuf, bool)>, project: Entity<Project>, cx: &mu
     ).detach_and_log_err(cx);
 }
 
+struct HistoryDiffHighlight;
+
 struct Preview {
     entry: TimelineEntry,
     target: PathBuf,
     historical: String,
     current: String,
     disk: Option<Vec<u8>>,
-    edits: Vec<(Range<usize>, Arc<str>)>,
+    hunks: Vec<HistoryHunk>,
 }
 
 struct PreparedFile {
@@ -92,6 +97,8 @@ struct HistoryView {
     old_editor: Entity<Editor>,
     current_editor: Entity<Editor>,
     diff_editor: Entity<Editor>,
+    old_blocks: Vec<CustomBlockId>,
+    current_blocks: Vec<CustomBlockId>,
     show_diff: bool,
     status: String,
     busy: bool,
@@ -129,10 +136,32 @@ impl HistoryView {
             old_editor: Self::preview_editor(window, cx),
             current_editor: Self::preview_editor(window, cx),
             diff_editor: Self::preview_editor(window, cx),
+            old_blocks: Vec::new(),
+            current_blocks: Vec::new(),
             show_diff: false,
             status: String::new(),
             busy: false,
         };
+        cx.subscribe_in(&this.old_editor, window, |this, editor, event, window, cx| {
+            if matches!(event, EditorEvent::ScrollPositionChanged { local: true, .. }) && !this.show_diff {
+                let position = editor.update(cx, |editor, cx| editor.scroll_position(cx));
+                this.current_editor.update(cx, |editor, cx| {
+                    let mut current = editor.scroll_position(cx);
+                    current.y = position.y;
+                    editor.set_scroll_position_internal(current, false, false, window, cx);
+                });
+            }
+        }).detach();
+        cx.subscribe_in(&this.current_editor, window, |this, editor, event, window, cx| {
+            if matches!(event, EditorEvent::ScrollPositionChanged { local: true, .. }) && !this.show_diff {
+                let position = editor.update(cx, |editor, cx| editor.scroll_position(cx));
+                this.old_editor.update(cx, |editor, cx| {
+                    let mut current = editor.scroll_position(cx);
+                    current.y = position.y;
+                    editor.set_scroll_position_internal(current, false, false, window, cx);
+                });
+            }
+        }).detach();
         this.refresh(window, cx);
         this
     }
@@ -142,12 +171,101 @@ impl HistoryView {
         cx.new(|cx| {
             let mut editor = Editor::for_buffer(buffer, None, window, cx);
             editor.set_read_only(true);
+            editor.set_soft_wrap_mode(language::language_settings::SoftWrap::None, cx);
             editor
         })
     }
 
     fn set_preview_text(editor: &Entity<Editor>, value: String, window: &mut Window, cx: &mut Context<Self>) {
         editor.update(cx, |editor, cx| editor.set_text(value, window, cx));
+    }
+
+    fn clear_diff_blocks(&mut self, cx: &mut Context<Self>) {
+        for (editor, blocks) in [(&self.old_editor, &mut self.old_blocks), (&self.current_editor, &mut self.current_blocks)] {
+            let ids = blocks.drain(..).collect();
+            editor.update(cx, |editor, cx| {
+                editor.remove_blocks(ids, None, cx);
+                editor.clear_row_highlights::<HistoryDiffHighlight>();
+            });
+        }
+    }
+
+    fn show_hunks(&mut self, preview: &Preview, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_diff_blocks(cx);
+        let view = cx.weak_entity();
+        let allow_restore = self.compare_to.is_none() && !preview.entry.revision.is_deleted();
+        for (historical, editor, blocks) in [
+            (true, &self.old_editor, &mut self.old_blocks),
+            (false, &self.current_editor, &mut self.current_blocks),
+        ] {
+            *blocks = editor.update(cx, |editor, cx| {
+                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                let mut properties = Vec::new();
+                for (index, hunk) in preview.hunks.iter().enumerate() {
+                    let (rows, bytes, other_rows, content) = if historical {
+                        (&hunk.historical_rows, &hunk.historical_bytes, &hunk.current_rows, &preview.historical)
+                    } else {
+                        (&hunk.current_rows, &hunk.current_bytes, &hunk.historical_rows, &preview.current)
+                    };
+                    let start = snapshot.anchor_before(MultiBufferOffset(bytes.start));
+                    let end = snapshot.anchor_after(MultiBufferOffset(bytes.end));
+                    if !bytes.is_empty() {
+                        editor.highlight_rows::<HistoryDiffHighlight>(
+                            start..end,
+                            if historical { |cx| cx.theme().status().deleted_background } else { |cx| cx.theme().status().created_background },
+                            RowHighlightOptions::default(),
+                            cx,
+                        );
+                    }
+                    // Use display blocks so alignment never modifies source text
+                    // or introduces synthetic characters into clipboard selections.
+                    let placement = |offset: usize| {
+                        let anchor = snapshot.anchor_before(MultiBufferOffset(offset));
+                        if offset == content.len() && !content.is_empty() && !content.ends_with('\n') {
+                            BlockPlacement::Below(anchor)
+                        } else {
+                            BlockPlacement::Above(anchor)
+                        }
+                    };
+                    let weak = view.clone();
+                    properties.push(BlockProperties {
+                        placement: placement(bytes.start),
+                        height: Some(1),
+                        style: BlockStyle::Fixed,
+                        priority: 0,
+                        render: Arc::new(move |block_cx| {
+                            let weak = weak.clone();
+                            h_flex().size_full().gap_1().px_1()
+                                .bg(block_cx.app.theme().colors().editor_highlighted_line_background)
+                                .child(Label::new(format!("Change {}", index + 1)))
+                                .when(historical && allow_restore, |row| {
+                                    row.child(Button::new(("inline-restore", index), "Restore →")
+                                        .on_click(move |_, window, cx| {
+                                            weak.update(cx, |this, cx| this.restore(Some(index), window, cx)).ok();
+                                        }))
+                                })
+                                .into_any_element()
+                        }),
+                    });
+                    let difference = other_rows.end.saturating_sub(other_rows.start)
+                        .saturating_sub(rows.end.saturating_sub(rows.start));
+                    if difference > 0 {
+                        properties.push(BlockProperties {
+                            placement: placement(bytes.end),
+                            height: Some(difference),
+                            style: BlockStyle::Fixed,
+                            priority: 1,
+                            render: Arc::new(|block_cx| {
+                                div().size_full().bg(block_cx.app.theme().colors().editor_highlighted_line_background).into_any_element()
+                            }),
+                        });
+                    }
+                }
+                let ids = editor.insert_blocks(properties, None, cx);
+                editor.set_scroll_position_internal(gpui::point(0., 0.), false, false, window, cx);
+                ids
+            });
+        }
     }
 
     fn selected_timestamp(&self) -> Option<u128> {
@@ -188,6 +306,7 @@ impl HistoryView {
         self.selected_label = Some(timestamp);
         self.compare_to = None;
         self.preview = None;
+        self.clear_diff_blocks(cx);
         for editor in [&self.old_editor, &self.current_editor, &self.diff_editor] {
             Self::set_preview_text(editor, String::new(), window, cx);
         }
@@ -252,6 +371,7 @@ impl HistoryView {
         self.selected = Some(index);
         self.selected_label = None;
         self.preview = None;
+        self.clear_diff_blocks(cx);
         self.busy = true;
         self.status = "Loading revision…".into();
         let source = if self.file_scope { self.scope.clone() } else { entry.source.clone() };
@@ -282,9 +402,9 @@ impl HistoryView {
                 let mut current = current;
                 text::LineEnding::normalize(&mut historical);
                 text::LineEnding::normalize(&mut current);
-                let edits = language::text_diff(&current, &historical);
+                let hunks = history_hunks(&current, &historical);
                 let diff = language::unified_diff(&historical, &current);
-                Ok::<_, anyhow::Error>((Preview { entry, target: source, historical, current, disk, edits }, diff))
+                Ok::<_, anyhow::Error>((Preview { entry, target: source, historical, current, disk, hunks }, diff))
             }).await;
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
@@ -293,7 +413,8 @@ impl HistoryView {
                         Self::set_preview_text(&this.old_editor, preview.historical.clone(), window, cx);
                         Self::set_preview_text(&this.current_editor, preview.current.clone(), window, cx);
                         Self::set_preview_text(&this.diff_editor, diff, window, cx);
-                        this.status = format!("{} differences · {}", preview.edits.len(), preview.entry.source.display());
+                        this.show_hunks(&preview, window, cx);
+                        this.status = format!("{} changes · {}", preview.hunks.len(), preview.entry.source.display());
                         this.preview = Some(preview);
                     }
                     Err(error) => this.status = format!("Text preview unavailable: {error}. You can still export the point in time."),
@@ -719,8 +840,8 @@ impl HistoryView {
         let expected = preview.current.clone();
         let expected_disk = preview.disk.clone();
         let replacement = if let Some(index) = fragment {
-            let Some((range, replacement)) = preview.edits.get(index) else { return };
-            match restore_fragment(&expected, &expected, range.clone(), replacement) {
+            let Some(hunk) = preview.hunks.get(index) else { return };
+            match restore_fragment(&expected, &expected, hunk.current_bytes.clone(), &preview.historical[hunk.historical_bytes.clone()]) {
                 Ok(text) => text,
                 Err(error) => {
                     self.status = format!("Invalid recovery fragment: {error}");
@@ -911,14 +1032,16 @@ impl Render for HistoryView {
                             .into_any_element()
                     })
                     .child(div().id("history-fragments").max_h(gpui::px(150.)).overflow_y_scroll()
-                        .children(self.preview.iter().flat_map(|preview| preview.edits.iter().enumerate()).map(|(index, (range, replacement))| {
+                        .children(self.preview.iter().flat_map(|preview| preview.hunks.iter().enumerate()).map(|(index, hunk)| {
                             h_flex().p_1().gap_2()
-                                .child(Label::new(format!("Change {} · bytes {}–{} · {} replacement bytes", index + 1, range.start, range.end, replacement.len())))
+                                .child(Label::new(format!("Change {} · current lines {}–{} · historical lines {}–{}", index + 1, hunk.current_rows.start + 1, hunk.current_rows.end.max(hunk.current_rows.start + 1), hunk.historical_rows.start + 1, hunk.historical_rows.end.max(hunk.historical_rows.start + 1))))
                                 .child(Button::new(("restore-fragment", index), "Restore fragment").disabled(!can_restore)
                                     .on_click(cx.listener(move |this, _, window, cx| this.restore(Some(index), window, cx))))
                                 .child(Button::new(("copy-fragment", index), "Copy fragment").on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some((_, replacement)) = this.preview.as_ref().and_then(|p| p.edits.get(index)) {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(replacement.to_string()));
+                                    if let Some(preview) = &this.preview
+                                        && let Some(hunk) = preview.hunks.get(index)
+                                    {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(preview.historical[hunk.historical_bytes.clone()].to_owned()));
                                     }
                                 })))
                         })))))
