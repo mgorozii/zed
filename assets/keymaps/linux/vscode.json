@@ -6,7 +6,11 @@
   {
     "context": "Editor",
     "use_key_equivalents": true,
+    "unbind": {
+      "shift-f12": "editor::GoToImplementation",
+    },
     "bindings": {
+      "shift-f12": "editor::FindAllReferences", // Go to References
       "shift-alt-f": "editor::Format", // Format Document (Windows-style; Linux `ctrl-shift-i` is a Zed default already)
       "ctrl-k ctrl-f": "editor::FormatSelections", // Format Selection
       "shift-alt-i": "editor::SplitSelectionIntoLines", // Insert cursor at end of each line selected
