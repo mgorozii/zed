@@ -14589,6 +14589,7 @@ dependencies = [
  "zed_credentials_provider",
  "zeroize",
  "zlog",
+ "zstd",
  "ztracing",
 ]
 
