@@ -1362,4 +1362,53 @@ mod tests {
         assert!(history.recovery_plan(&[path], 3).unwrap().remove.is_empty());
     }
 
+    #[test]
+    fn large_snapshots_are_compressed_and_verified_against_original_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let path = file("large.rs");
+        let bytes = "a repeated source line\n".repeat(4096).into_bytes();
+        history.record(&path, &bytes, 10).unwrap();
+        let revision = history.revisions(&path).unwrap().pop().unwrap();
+        assert_eq!(revision.read().unwrap(), bytes);
+        assert!(fs::metadata(revision.path()).unwrap().len() < bytes.len() as u64 / 2);
+        fs::write(revision.path(), b"broken compressed data").unwrap();
+        assert!(revision.read().is_err());
+    }
+
+    #[test]
+    fn retention_preserves_anchor_at_cutoff_and_drops_expired_labels() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let path = file("a");
+        history.record(&path, b"one", 1).unwrap();
+        history.record(&path, b"two", 2).unwrap();
+        history.put_label_at(&path, "expired", 3).unwrap();
+        history.record(&path, b"three", 4).unwrap();
+        history.put_label_at(&path, "keep", 6).unwrap();
+        history.record(&path, b"four", 7).unwrap();
+        assert_eq!(history.prune_before(5).unwrap(), 3);
+        assert_eq!(history.revisions(&path).unwrap().iter().map(|revision| revision.timestamp_nanos).collect::<Vec<_>>(), vec![4, 7]);
+        assert_eq!(history.state_at(&path, 5).unwrap()[&path].read().unwrap(), b"three");
+        assert_eq!(history.labels(&path).unwrap()[0].name, "keep");
+    }
+
+    #[test]
+    fn disabling_capture_preserves_existing_history_and_explicit_recovery_backups() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_owned();
+        let history = LocalHistory::new(root.clone());
+        let path = file("a");
+        history.record(&path, b"before", 1).unwrap();
+        history.set_retention_days(Some(0)).unwrap();
+        let history = LocalHistory::new(root);
+        assert_eq!(history.retention_days().unwrap(), Some(0));
+        history.record(&path, b"disabled", 2).unwrap();
+        assert_eq!(contents(&history, &path), vec![b"before".to_vec()]);
+        history.checkpoint(&path, b"explicit backup").unwrap();
+        assert_eq!(history.revisions(&path).unwrap().last().unwrap().read().unwrap(), b"explicit backup");
+        history.set_retention_days(None).unwrap();
+        assert_eq!(history.retention_days().unwrap(), None);
+    }
+
 }
