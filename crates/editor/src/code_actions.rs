@@ -573,3 +573,100 @@ impl CodeActionProvider for Entity<Project> {
         })
     }
 }
+
+
+#[cfg(test)]
+mod refactor_tests {
+    use super::*;
+    use crate::{editor_tests::init_test, test::editor_lsp_test_context::EditorLspTestContext};
+    use gpui::TestAppContext;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn test_refactor_this_kind_filter() {
+        for kind in ["refactor", "refactor.extract", "refactor.inline", "refactor.rewrite.foo"] {
+            let action = lsp::CodeAction {
+                kind: Some(kind.into()),
+                ..Default::default()
+            };
+            assert!(is_refactoring(&LspAction::Action(Box::new(action))));
+        }
+        for kind in ["quickfix", "source.organizeImports", "refactoring", ""] {
+            let action = lsp::CodeAction {
+                kind: Some(kind.into()),
+                ..Default::default()
+            };
+            assert!(!is_refactoring(&LspAction::Action(Box::new(action))));
+        }
+        assert!(!is_refactoring(&LspAction::Action(Box::default())));
+        assert!(!is_refactoring(&LspAction::Command(lsp::Command::default())));
+        let disabled = lsp::CodeAction {
+            kind: Some(CodeActionKind::REFACTOR),
+            disabled: Some(lsp::CodeActionDisabled { reason: "not available".into() }),
+            ..Default::default()
+        };
+        assert!(!is_refactoring(&LspAction::Action(Box::new(disabled))));
+    }
+
+    #[gpui::test]
+    async fn test_refactor_this_requests_only_refactors_and_applies_edit(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        let mut cx = EditorLspTestContext::new_rust(
+            lsp::ServerCapabilities {
+                code_action_provider: Some(lsp::CodeActionProviderCapability::Simple(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        let requested_refactors = Arc::new(AtomicBool::new(false));
+        let flag = requested_refactors.clone();
+        let uri = cx.buffer_lsp_url.clone();
+        let _requests = cx.set_request_handler::<lsp::request::CodeActionRequest, _, _>(
+            move |params, _, _| {
+                let uri = uri.clone();
+                let flag = flag.clone();
+                async move {
+                    if params.context.only.as_deref() == Some(&[CodeActionKind::REFACTOR]) {
+                        flag.store(true, Ordering::SeqCst);
+                        assert_eq!(params.range, lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 3)));
+                    }
+                    Ok(Some(vec![
+                        lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction {
+                            title: "Quick fix".into(),
+                            kind: Some(CodeActionKind::QUICKFIX),
+                            ..Default::default()
+                        }),
+                        lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction {
+                            title: "Extract variable".into(),
+                            kind: Some(CodeActionKind::REFACTOR_EXTRACT),
+                            edit: Some(lsp::WorkspaceEdit::new(
+                                [(uri, vec![lsp::TextEdit::new(
+                                    lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 3)),
+                                    "bar".into(),
+                                )])].into_iter().collect(),
+                            )),
+                            ..Default::default()
+                        }),
+                    ]))
+                }
+            },
+        );
+        cx.set_state("«fooˇ»");
+        cx.dispatch_action(RefactorThis);
+        cx.run_until_parked();
+        assert!(requested_refactors.load(Ordering::SeqCst));
+        cx.update_editor(|editor, _, _| {
+            let menu = editor.context_menu.borrow();
+            let Some(CodeContextMenu::CodeActions(menu)) = menu.as_ref() else {
+                panic!("expected refactor menu");
+            };
+            assert_eq!(menu.actions.get(0).unwrap().label(), "Extract variable");
+            assert!(menu.actions.get(1).is_none());
+            assert!(menu.actions.tasks().is_none());
+        });
+        cx.dispatch_action(ConfirmCodeAction { item_ix: Some(0) });
+        cx.run_until_parked();
+        assert_eq!(cx.buffer_text(), "bar");
+    }
+}
