@@ -495,11 +495,15 @@ impl LocalBufferStore {
                         history.record_move(absolute.clone(), snapshot.absolutize(&entry.path));
                     }
                     history.record_disk(absolute, true);
-                } else if !open && snapshot.entry_for_path(path).is_some_and(|entry| {
+                } else if snapshot.entry_for_path(path).is_some_and(|entry| {
                     entry.is_file() && !entry.is_ignored && !entry.is_external
                         && !entry.is_private && !entry.is_fifo
                 }) {
-                    history.record_disk(absolute, false);
+                    if matches!(change, PathChange::Added) {
+                        history.record_disk_creation(absolute);
+                    } else if !open {
+                        history.record_disk(absolute, false);
+                    }
                 }
             }
             Self::local_worktree_entry_changed(
