@@ -539,6 +539,20 @@ impl LocalHistory {
 
     pub fn export_scopes_at(&self, scope: &Path, scopes: &[PathBuf], timestamp: u128, parent: &Path) -> io::Result<PathBuf> {
         let states = self.state_at_scopes(scopes, timestamp)?;
+        self.export_states(scope, states, parent)
+    }
+
+    pub fn file_state_at(&self, path: &Path, timestamp: u128) -> io::Result<BTreeMap<PathBuf, Revision>> {
+        let mut states = BTreeMap::new();
+        if let Some(entry) = self.file_timeline(path)?.into_iter().find(|entry| entry.revision.timestamp_nanos <= timestamp)
+            && !entry.revision.is_deleted()
+        {
+            states.insert(path.to_owned(), entry.revision);
+        }
+        Ok(states)
+    }
+
+    pub fn export_states(&self, scope: &Path, states: BTreeMap<PathBuf, Revision>, parent: &Path) -> io::Result<PathBuf> {
         let temporary = tempfile::Builder::new().prefix("zed-local-history-").tempdir_in(parent)?;
         for (source, revision) in states {
             let mut relative = source.strip_prefix(scope).map_err(io::Error::other)?;
