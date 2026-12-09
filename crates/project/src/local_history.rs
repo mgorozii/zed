@@ -1548,4 +1548,22 @@ mod tests {
         assert_eq!(history.retention_days().unwrap(), None);
     }
 
+    #[test]
+    fn line_hunks_restore_complete_blocks_without_touching_other_changes() {
+        let historical = "α\nold first\ncommon\ncommon2\nold second\nend";
+        let current = "α\nnew first\nextra\ncommon\ncommon2\nnew second\nend\n";
+        let hunks = history_hunks(current, historical);
+        assert!(hunks.len() >= 2);
+        let first = &hunks[0];
+        let result = restore_fragment(current, current, first.current_bytes.clone(), &historical[first.historical_bytes.clone()]).unwrap();
+        assert!(result.contains("old first"));
+        assert!(!result.contains("extra"));
+        assert!(result.contains("new second"));
+        let mut complete = current.to_owned();
+        for hunk in hunks.iter().rev() {
+            complete.replace_range(hunk.current_bytes.clone(), &historical[hunk.historical_bytes.clone()]);
+        }
+        assert_eq!(complete, historical);
+    }
+
 }
