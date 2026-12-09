@@ -1087,4 +1087,57 @@ mod tests {
         assert!(history.patch_between(&file("src"), 3, 3).unwrap().is_empty());
     }
 
+    #[test]
+    fn move_lineage_survives_rename_chain_and_directory_move() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let a = file("src/a");
+        let b = file("src/b");
+        let c = file("lib/b");
+        history.record(&a, b"initial", 1).unwrap();
+        history.record_deleted(&a, 2).unwrap();
+        history.record(&b, b"renamed", 3).unwrap();
+        history.record_move_at(&a, &b, 4).unwrap();
+        history.record_deleted(&b, 5).unwrap();
+        history.record(&c, b"moved", 6).unwrap();
+        history.record_move_at(&file("src"), &file("lib"), 7).unwrap();
+        let entries = history.file_timeline(&c).unwrap();
+        assert_eq!(entries.iter().filter(|e| !e.revision.is_deleted()).map(|e| e.revision.read().unwrap()).collect::<Vec<_>>(), vec![b"moved".to_vec(), b"renamed".to_vec(), b"initial".to_vec()]);
+        assert_eq!(history.state_at(&file("src"), 1).unwrap()[&a].read().unwrap(), b"initial");
+        assert!(history.state_at(&file("src"), 7).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recreated_path_does_not_inherit_unrelated_move_lineage() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let a = file("a");
+        let b = file("b");
+        history.record(&a, b"old identity", 1).unwrap();
+        history.record_deleted(&a, 2).unwrap();
+        history.record(&b, b"moved", 3).unwrap();
+        history.record_move_at(&a, &b, 4).unwrap();
+        history.record_deleted(&b, 5).unwrap();
+        history.record(&b, b"new identity", 6).unwrap();
+        assert!(history.file_timeline(&b).unwrap().iter().all(|entry| entry.source == b));
+    }
+
+    #[test]
+    fn multiple_scopes_exclude_unselected_siblings_and_deduplicate_overlaps() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let a = file("src/a");
+        let b = file("lib/b");
+        history.record(&a, b"a", 1).unwrap();
+        history.record(&b, b"b", 2).unwrap();
+        history.record(&file("src/unselected"), b"unselected", 3).unwrap();
+        let scopes = vec![a.clone(), b.clone(), file("lib")];
+        let entries = history.timeline_for_scopes(&scopes).unwrap();
+        assert_eq!(entries.len(), 2);
+        let states = history.state_at_scopes(&scopes, 3).unwrap();
+        assert_eq!(states.len(), 2);
+        assert!(states.contains_key(&a));
+        assert!(states.contains_key(&b));
+    }
+
 }
