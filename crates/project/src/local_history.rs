@@ -1280,4 +1280,40 @@ mod tests {
         assert!(states.contains_key(&b));
     }
 
+    #[test]
+    fn pit_plan_removes_only_paths_with_evidence_of_absence() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let keep = file("src/keep");
+        let later_created = file("src/created");
+        let later_discovered = file("src/discovered");
+        let resurrected = file("src/resurrected");
+        history.record(&keep, b"old", 1).unwrap();
+        history.record(&resurrected, b"old identity", 2).unwrap();
+        history.record_deleted(&resurrected, 3).unwrap();
+        history.record(&keep, b"changed", 5).unwrap();
+        history.record_created(&later_created, b"new", 6).unwrap();
+        history.record(&later_discovered, b"first observed", 7).unwrap();
+        history.record_created(&resurrected, b"new identity", 8).unwrap();
+        let plan = history.recovery_plan(&[file("src")], 4).unwrap();
+        assert_eq!(plan.restore.len(), 1);
+        assert_eq!(plan.restore[&keep].read().unwrap(), b"old");
+        assert_eq!(plan.remove, vec![later_created, resurrected]);
+        assert_eq!(plan.unknown, vec![later_discovered]);
+    }
+
+    #[test]
+    fn creation_marker_is_distinct_from_first_observation_and_survives_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = file("new");
+        let root = directory.path().to_owned();
+        LocalHistory::new(root.clone()).record_created(&path, b"", 3).unwrap();
+        let history = LocalHistory::new(root);
+        let revisions = history.revisions(&path).unwrap();
+        assert!(revisions[0].is_created());
+        assert_eq!(revisions[0].read().unwrap(), b"");
+        assert_eq!(history.recovery_plan(&[path.clone()], 2).unwrap().remove, vec![path.clone()]);
+        assert!(history.recovery_plan(&[path], 3).unwrap().remove.is_empty());
+    }
+
 }
