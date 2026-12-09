@@ -6,7 +6,7 @@ use gpui::{
     Window, WindowOptions, TitlebarOptions, PathPromptOptions, div, prelude::*,
 };
 use language::{Buffer, Capability};
-use project::{Project, ProjectPath, local_history::{HistoryLabel, LocalHistory, TimelineEntry, history_patch, read_live_file, restore_fragment, validate_recovery_target}};
+use project::{Project, ProjectPath, local_history::{HistoryLabel, LocalHistory, TimelineEntry, history_patch, read_live_file, restore_fragment, save_history_patch, validate_recovery_target}};
 use std::{path::PathBuf, sync::Arc, ops::Range};
 use ui::{Button, Label, prelude::*};
 
@@ -374,7 +374,7 @@ impl HistoryView {
                         history.patch_between_scopes(&scope, &scopes, before, after)?
                     };
                     if patch.is_empty() { return Err(std::io::Error::other("No changes to export")); }
-                    save_patch(&destination, &patch)?;
+                    save_history_patch(&destination, &patch)?;
                     Ok(destination)
                 }).await.map(Some).map_err(anyhow::Error::from)
             }.await;
@@ -427,7 +427,7 @@ impl HistoryView {
                 cx.background_spawn(async move {
                     let patch = history_patch(&filename, old.as_deref(), new.as_deref())?;
                     if patch.is_empty() { return Err(std::io::Error::other("No changes to export")); }
-                    save_patch(&destination, &patch)?;
+                    save_history_patch(&destination, &patch)?;
                     Ok(destination)
                 }).await.map(Some).map_err(anyhow::Error::from)
             }.await;
@@ -814,17 +814,6 @@ impl HistoryView {
         }).detach();
         cx.notify();
     }
-}
-
-fn save_patch(destination: &std::path::Path, patch: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    // Atomic no-clobber publication; do not leave a partial patch on failure.
-    let parent = destination.parent().ok_or_else(|| std::io::Error::other("Patch needs a parent folder"))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(patch.as_bytes())?;
-    temporary.as_file().sync_all()?;
-    temporary.persist_noclobber(destination).map_err(|error| error.error)?;
-    Ok(())
 }
 
 fn recovery_path(
