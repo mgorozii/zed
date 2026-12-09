@@ -849,4 +849,70 @@ mod tests {
         assert!(!outside.join("new").exists());
     }
 
+    #[test]
+    fn named_checkpoints_are_ordered_persistent_and_scoped() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_owned();
+        let a = file("src/a");
+        let b = file("other/b");
+        let history = LocalHistory::new(root.clone());
+        history.record(&a, b"before", 10).unwrap();
+        let label = history.put_label_at(&file("src"), "Before refactor", 20).unwrap();
+        history.record(&a, b"after", 15).unwrap();
+        history.put_label_at(&file("other"), "Other project", 30).unwrap();
+        history.record(&b, b"unrelated", 31).unwrap();
+        let history = LocalHistory::new(root);
+        assert_eq!(history.labels(&a).unwrap(), vec![label.clone()]);
+        assert_eq!(history.labels(&file("src")).unwrap(), vec![label.clone()]);
+        assert_eq!(history.state_at(&file("src"), label.timestamp_nanos).unwrap()[&a].read().unwrap(), b"before");
+        assert!(history.put_label_at(&file("src"), "   ", 40).is_err());
+    }
+
+    #[test]
+    fn content_search_matches_historical_not_only_current_versions() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let a = file("src/a");
+        history.record(&a, "fn forgotten() {}\n".as_bytes(), 10).unwrap();
+        history.record(&a, b"current", 20).unwrap();
+        history.record(&file("src-other/a"), b"forgotten", 30).unwrap();
+        history.record(&file("src/binary"), &[0xff, 0x00], 40).unwrap();
+        history.record_deleted(&a, 50).unwrap();
+        let results = history.search(&file("src"), "forgotten").unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].source, a);
+        assert_eq!(results[0].revision.timestamp_nanos, 10);
+    }
+
+    #[test]
+    fn comparing_two_historical_revisions_produces_reversible_patch() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let path = file("a.rs");
+        history.record(&path, b"before\nlast", 10).unwrap();
+        history.record(&path, b"after\nlast\n", 20).unwrap();
+        let revisions = history.revisions(&path).unwrap();
+        let patch = history_patch("a.rs", Some(&revisions[0].read().unwrap()), Some(&revisions[1].read().unwrap())).unwrap();
+        assert!(patch.contains("--- a/a.rs"));
+        assert!(patch.contains("+++ b/a.rs"));
+        assert_eq!(language::apply_diff_patch("before\nlast", &patch).unwrap(), "after\nlast\n");
+        assert_eq!(language::apply_reversed_diff_patch("after\nlast\n", &patch).unwrap(), "before\nlast");
+        assert!(history_patch("../outside", Some(b"a"), Some(b"b")).is_err());
+    }
+
+    #[test]
+    fn scope_patch_includes_creations_and_deletions() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let a = file("src/a");
+        let b = file("src/b");
+        history.record(&a, b"old\n", 1).unwrap();
+        history.record_deleted(&a, 2).unwrap();
+        history.record(&b, b"new\n", 3).unwrap();
+        let patch = history.patch_between(&file("src"), 1, 3).unwrap();
+        assert!(patch.contains("--- a/a\n+++ /dev/null"));
+        assert!(patch.contains("--- /dev/null\n+++ b/b"));
+        assert!(history.patch_between(&file("src"), 3, 3).unwrap().is_empty());
+    }
+
 }
