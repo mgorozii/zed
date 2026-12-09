@@ -2944,6 +2944,8 @@ assets/keymaps/macos/jetbrains.json	3	Editor	false	bindings	shift-alt-right	edit
 assets/keymaps/macos/jetbrains.json	3	Editor	false	bindings	ctrl-f8	editor::ToggleBreakpoint	
 assets/keymaps/macos/jetbrains.json	3	Editor	false	bindings	ctrl-shift-f8	editor::EditLogBreakpoint	
 assets/keymaps/macos/jetbrains.json	3	Editor	false	bindings	cmd-shift-u	editor::ToggleCase	
+assets/keymaps/macos/jetbrains.json	4	Editor && mode == full	false	bindings	cmd-shift-enter	editor::CompleteCurrentStatement	
+assets/keymaps/macos/jetbrains.json	4	Editor && mode == full	false	bindings	ctrl-t	editor::RefactorThis	
 assets/keymaps/macos/jetbrains.json	4	Editor && mode == full	false	bindings	cmd-f12	outline::Toggle	
 assets/keymaps/macos/jetbrains.json	4	Editor && mode == full	false	bindings	cmd-r	buffer_search::Deploy	[{"replace_enabled":true}]
 assets/keymaps/macos/jetbrains.json	4	Editor && mode == full	false	bindings	cmd-l	go_to_line::Toggle	
@@ -2981,7 +2983,7 @@ assets/keymaps/macos/jetbrains.json	9	Workspace	false	bindings	cmd-shift-o	file_
 assets/keymaps/macos/jetbrains.json	9	Workspace	false	bindings	cmd-shift-n	file_finder::Toggle	
 assets/keymaps/macos/jetbrains.json	9	Workspace	false	bindings	cmd-n	project_symbols::Toggle	
 assets/keymaps/macos/jetbrains.json	9	Workspace	false	bindings	cmd-shift-a	command_palette::Toggle	
-assets/keymaps/macos/jetbrains.json	9	Workspace	false	bindings	shift shift	command_palette::Toggle	
+assets/keymaps/macos/jetbrains.json	9	Workspace	false	bindings	shift shift	command_palette::SearchEverywhere	
 assets/keymaps/macos/jetbrains.json	9	Workspace	false	bindings	cmd-alt-o	project_symbols::Toggle	
 assets/keymaps/macos/jetbrains.json	9	Workspace	false	bindings	cmd-o	project_symbols::Toggle	
 assets/keymaps/macos/jetbrains.json	9	Workspace	false	bindings	cmd-1	project_panel::ToggleFocus	
@@ -3091,6 +3093,8 @@ assets/keymaps/linux/jetbrains.json	2	Editor	false	bindings	shift-alt-right	edit
 assets/keymaps/linux/jetbrains.json	2	Editor	false	bindings	ctrl-f8	editor::ToggleBreakpoint	
 assets/keymaps/linux/jetbrains.json	2	Editor	false	bindings	ctrl-shift-f8	editor::EditLogBreakpoint	
 assets/keymaps/linux/jetbrains.json	2	Editor	false	bindings	ctrl-shift-u	editor::ToggleCase	
+assets/keymaps/linux/jetbrains.json	3	Editor && mode == full	false	bindings	ctrl-shift-enter	editor::CompleteCurrentStatement	
+assets/keymaps/linux/jetbrains.json	3	Editor && mode == full	false	bindings	ctrl-alt-shift-t	editor::RefactorThis	
 assets/keymaps/linux/jetbrains.json	3	Editor && mode == full	false	bindings	ctrl-f12	outline::Toggle	
 assets/keymaps/linux/jetbrains.json	3	Editor && mode == full	false	bindings	ctrl-r	buffer_search::Deploy	[{"replace_enabled":true}]
 assets/keymaps/linux/jetbrains.json	3	Editor && mode == full	false	bindings	ctrl-e	file_finder::Toggle	
@@ -3124,7 +3128,7 @@ assets/keymaps/linux/jetbrains.json	8	Workspace	false	bindings	ctrl-shift-n	file
 assets/keymaps/linux/jetbrains.json	8	Workspace	false	bindings	ctrl-alt-n	file_finder::Toggle	
 assets/keymaps/linux/jetbrains.json	8	Workspace	false	bindings	ctrl-n	project_symbols::Toggle	
 assets/keymaps/linux/jetbrains.json	8	Workspace	false	bindings	ctrl-shift-a	command_palette::Toggle	
-assets/keymaps/linux/jetbrains.json	8	Workspace	false	bindings	shift shift	command_palette::Toggle	
+assets/keymaps/linux/jetbrains.json	8	Workspace	false	bindings	shift shift	command_palette::SearchEverywhere	
 assets/keymaps/linux/jetbrains.json	8	Workspace	false	bindings	ctrl-alt-shift-n	project_symbols::Toggle	
 assets/keymaps/linux/jetbrains.json	8	Workspace	false	bindings	alt-0	git_panel::ToggleFocus	
 assets/keymaps/linux/jetbrains.json	8	Workspace	false	bindings	alt-1	project_panel::ToggleFocus	
@@ -3244,6 +3248,7 @@ assets/keymaps/specific-overrides-macos.json	4	TextFinder || (TextFinder > Picke
 assets/keymaps/specific-overrides-macos.json	4	TextFinder || (TextFinder > Picker > Editor) || (TextFinder > Picker > menu)	true	bindings	cmd-k	pane::SplitUp	
 assets/keymaps/specific-overrides-macos.json	4	TextFinder || (TextFinder > Picker > Editor) || (TextFinder > Picker > menu)	true	bindings	cmd-h	pane::SplitLeft	
 assets/keymaps/specific-overrides-macos.json	4	TextFinder || (TextFinder > Picker > Editor) || (TextFinder > Picker > menu)	true	bindings	cmd-l	pane::SplitRight	
+assets/keymaps/specific-overrides-macos.json	5	SearchEverywhere > Picker > Editor	false	bindings	tab	command_palette::CycleSearchEverywhereCategory	
 assets/keymaps/specific-overrides.json	1	Picker > Editor	false	bindings	ctrl-shift-a	picker::ToggleActionsMenu	
 assets/keymaps/specific-overrides.json	1	Picker > Editor	false	bindings	ctrl-shift-s	picker::ToggleMultiSelect	
 assets/keymaps/specific-overrides.json	1	Picker > Editor	false	bindings	ctrl-alt-p	picker::TogglePreview	
@@ -3265,3 +3270,4 @@ assets/keymaps/specific-overrides.json	4	TextFinder || (TextFinder > Picker > Ed
 assets/keymaps/specific-overrides.json	4	TextFinder || (TextFinder > Picker > Editor) || (TextFinder > Picker > menu)	false	bindings	ctrl-{	text_finder::Fold	
 assets/keymaps/specific-overrides.json	4	TextFinder || (TextFinder > Picker > Editor) || (TextFinder > Picker > menu)	false	bindings	ctrl-}	text_finder::Unfold	
 assets/keymaps/specific-overrides.json	4	TextFinder || (TextFinder > Picker > Editor) || (TextFinder > Picker > menu)	false	bindings	ctrl-shift-enter	text_finder::ToggleFoldAll	
+assets/keymaps/specific-overrides.json	5	SearchEverywhere > Picker > Editor	false	bindings	tab	command_palette::CycleSearchEverywhereCategory	
