@@ -25,6 +25,7 @@ pub struct Revision {
     path: PathBuf,
     checksum: Option<String>,
     deleted: bool,
+    created: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +61,13 @@ fn timestamp_label(timestamp: u128) -> String {
         .unwrap_or_else(|| timestamp.to_string())
 }
 
+#[derive(Debug)]
+pub struct RecoveryPlan {
+    pub restore: BTreeMap<PathBuf, Revision>,
+    pub remove: Vec<PathBuf>,
+    pub unknown: Vec<PathBuf>,
+}
+
 impl Revision {
     pub fn timestamp_label(&self) -> String {
         timestamp_label(self.timestamp_nanos)
@@ -71,6 +79,10 @@ impl Revision {
 
     pub fn is_deleted(&self) -> bool {
         self.deleted
+    }
+
+    pub fn is_created(&self) -> bool {
+        self.created
     }
 
     pub fn read(&self) -> io::Result<Vec<u8>> {
@@ -127,10 +139,12 @@ impl LocalHistory {
             }
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            let (stem, deleted) = if let Some(stem) = name.strip_suffix(".snapshot") {
-                (stem, false)
+            let (stem, deleted, created) = if let Some(stem) = name.strip_suffix(".snapshot") {
+                (stem, false, false)
             } else if let Some(stem) = name.strip_suffix(".deleted") {
-                (stem, true)
+                (stem, true, false)
+            } else if let Some(stem) = name.strip_suffix(".created") {
+                (stem, false, true)
             } else {
                 continue;
             };
@@ -140,7 +154,7 @@ impl LocalHistory {
                 None => (stem, None), // legacy v1 snapshot
             };
             let Ok(timestamp_nanos) = timestamp.parse::<u128>() else { continue };
-            revisions.push(Revision { timestamp_nanos, path: entry.path(), checksum, deleted });
+            revisions.push(Revision { timestamp_nanos, path: entry.path(), checksum, deleted, created });
         }
         revisions.sort_unstable_by_key(|revision| revision.timestamp_nanos);
         Ok(revisions)
@@ -208,7 +222,7 @@ impl LocalHistory {
                     if !entry.file_type()?.is_file() { continue; }
                     let name = entry.file_name();
                     let Some(name) = name.to_str() else { continue; };
-                    let Some(stem) = name.strip_suffix(".snapshot").or_else(|| name.strip_suffix(".deleted")).or_else(|| name.strip_suffix(".label")).or_else(|| name.strip_suffix(".move")) else { continue; };
+                    let Some(stem) = name.strip_suffix(".snapshot").or_else(|| name.strip_suffix(".deleted")).or_else(|| name.strip_suffix(".created")).or_else(|| name.strip_suffix(".label")).or_else(|| name.strip_suffix(".move")) else { continue; };
                     let timestamp = stem.split_once('-').map_or(stem, |(timestamp, _)| timestamp);
                     if let Ok(timestamp) = timestamp.parse::<u128>() {
                         last = Some(last.map_or(timestamp, |last| last.max(timestamp)));
@@ -230,14 +244,18 @@ impl LocalHistory {
     }
 
     pub fn record(&self, path: &Path, contents: &[u8], timestamp_nanos: u128) -> io::Result<()> {
-        self.record_state(path, Some(contents), timestamp_nanos)
+        self.record_state(path, Some(contents), timestamp_nanos, false)
     }
 
     pub fn record_deleted(&self, path: &Path, timestamp_nanos: u128) -> io::Result<()> {
-        self.record_state(path, None, timestamp_nanos)
+        self.record_state(path, None, timestamp_nanos, false)
     }
 
-    fn record_state(&self, path: &Path, contents: Option<&[u8]>, timestamp_nanos: u128) -> io::Result<()> {
+    pub fn record_created(&self, path: &Path, contents: &[u8], timestamp_nanos: u128) -> io::Result<()> {
+        self.record_state(path, Some(contents), timestamp_nanos, true)
+    }
+
+    fn record_state(&self, path: &Path, contents: Option<&[u8]>, timestamp_nanos: u128, created: bool) -> io::Result<()> {
         if !path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "history requires a normalized absolute path"));
         }
@@ -271,7 +289,7 @@ impl LocalHistory {
         let mut timestamp = timestamp_nanos;
         if let Some(previous) = revisions.last() {
             let duplicate = match contents {
-                Some(bytes) => !previous.deleted && previous.read()? == bytes,
+                Some(bytes) => !previous.deleted && (!created || previous.created) && previous.read()? == bytes,
                 None => previous.deleted,
             };
             if duplicate { return Ok(()); }
@@ -284,7 +302,7 @@ impl LocalHistory {
         let timestamp = self.reserve_timestamp(timestamp)?;
         let bytes = contents.unwrap_or_default();
         let digest = Sha256::digest(bytes);
-        let extension = if contents.is_some() { "snapshot" } else { "deleted" };
+        let extension = if created { "created" } else if contents.is_some() { "snapshot" } else { "deleted" };
         let destination = directory.join(format!("{timestamp:039}-{digest:x}.{extension}"));
         let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
         temporary.write_all(bytes)?;
@@ -531,6 +549,25 @@ impl LocalHistory {
         Ok(states)
     }
 
+    /// Separate known-present, known-absent and unknown paths. Initial scan
+    /// observations cannot prove a path did not exist before the first snapshot.
+    pub fn recovery_plan(&self, scopes: &[PathBuf], timestamp: u128) -> io::Result<RecoveryPlan> {
+        let mut paths: BTreeMap<PathBuf, Vec<Revision>> = BTreeMap::new();
+        for entry in self.timeline_for_scopes(scopes)?.into_iter().rev() {
+            paths.entry(entry.source).or_default().push(entry.revision);
+        }
+        let mut plan = RecoveryPlan { restore: BTreeMap::new(), remove: Vec::new(), unknown: Vec::new() };
+        for (path, revisions) in paths {
+            match revisions.iter().rev().find(|revision| revision.timestamp_nanos <= timestamp) {
+                Some(revision) if !revision.is_deleted() => { plan.restore.insert(path, revision.clone()); }
+                Some(_) => plan.remove.push(path),
+                None if revisions.first().is_some_and(Revision::is_created) => plan.remove.push(path),
+                None => plan.unknown.push(path),
+            }
+        }
+        Ok(plan)
+    }
+
     /// Materialize a tracked point in time into a fresh private directory.
     /// Never overwrite live files. Failed or corrupt exports are removed.
     pub fn export_at(&self, scope: &Path, timestamp: u128, parent: &Path) -> io::Result<PathBuf> {
@@ -679,7 +716,7 @@ struct PendingRevision {
 
 enum HistoryCommand {
     Record(PendingRevision),
-    Disk(PathBuf, u128, bool),
+    Disk(PathBuf, u128, bool, bool),
     Label(PathBuf, String, oneshot::Sender<io::Result<HistoryLabel>>),
     Move(PathBuf, PathBuf),
     Flush(oneshot::Sender<io::Result<()>>),
@@ -720,13 +757,15 @@ impl HistoryWriter {
                                 failure = Some(error);
                             }
                         }
-                        HistoryCommand::Disk(path, timestamp, deleted) => {
+                        HistoryCommand::Disk(path, timestamp, deleted, created) => {
                             let result = if deleted {
                                 // A removed entry can also be a rename or a scan artifact.
                                 if path.exists() { Ok(()) } else { history.record_deleted(&path, timestamp) }
                             } else {
                                 match fs::symlink_metadata(&path) {
-                                    Ok(metadata) if metadata.is_file() => fs::read(&path).and_then(|bytes| history.record(&path, &bytes, timestamp)),
+                                    Ok(metadata) if metadata.is_file() => fs::read(&path).and_then(|bytes| {
+                                        if created { history.record_created(&path, &bytes, timestamp) } else { history.record(&path, &bytes, timestamp) }
+                                    }),
                                     Ok(_) => Ok(()),
                                     Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                                     Err(error) => Err(error),
@@ -782,7 +821,14 @@ impl HistoryWriter {
 
     pub(crate) fn record_disk(&self, path: PathBuf, deleted: bool) {
         let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        if self.sender.send(HistoryCommand::Disk(path, timestamp, deleted)).is_err() {
+        if self.sender.send(HistoryCommand::Disk(path, timestamp, deleted, false)).is_err() {
+            log::error!("Local history worker has stopped");
+        }
+    }
+
+    pub(crate) fn record_disk_creation(&self, path: PathBuf) {
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        if self.sender.send(HistoryCommand::Disk(path, timestamp, false, true)).is_err() {
             log::error!("Local history worker has stopped");
         }
     }
