@@ -5,11 +5,11 @@ use command_palette_hooks::CommandPaletteFilter;
 use editor::{Bias, Editor, SelectionEffects, scroll::Autoscroll};
 use gpui::{
     Action, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    ParentElement, Render, Task, TaskExt, WeakEntity, Window, actions,
+    ParentElement, Render, Styled, Task, TaskExt, WeakEntity, Window, actions,
 };
 use picker::{Picker, PickerDelegate};
 use project::{Project, ProjectPath, Symbol, lsp_store::SymbolLocation};
-use ui::{Button, Label, ListItem, ListItemSpacing, prelude::*};
+use ui::{Button, ButtonLike, Label, ListItem, ListItemSpacing, prelude::*};
 use util::ResultExt;
 use workspace::{ModalView, Workspace};
 
@@ -596,10 +596,9 @@ mod tests {
     #[gpui::test]
     async fn test_search_everywhere_files_symbols_actions_and_filters(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            let app_state = workspace::AppState::test(cx);
+            let _app_state = workspace::AppState::test(cx);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             menu::init();
-            workspace::init(app_state, cx);
         });
         let mut cx = EditorLspTestContext::new_rust(
             lsp::ServerCapabilities {
