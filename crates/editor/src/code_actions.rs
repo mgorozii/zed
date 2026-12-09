@@ -728,7 +728,7 @@ mod refactor_tests {
                 let uri = uri.clone();
                 let flag = flag.clone();
                 async move {
-                    if params.context.only.as_deref() == Some(&[CodeActionKind::REFACTOR]) {
+                    if params.context.only.as_ref().is_some_and(|kinds| kinds.as_slice() == [CodeActionKind::REFACTOR]) {
                         flag.store(true, Ordering::SeqCst);
                         assert_eq!(params.range, lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 3)));
                     }
