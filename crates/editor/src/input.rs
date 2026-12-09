@@ -3132,3 +3132,52 @@ impl EntityInputHandler for Editor {
         self.expects_character_input
     }
 }
+
+
+#[cfg(test)]
+mod line_comment_compatibility_tests {
+    use super::*;
+    use crate::{editor_tests::init_test, test::editor_test_context::EditorTestContext};
+    use gpui::TestAppContext;
+    use language::LanguageConfig;
+
+    #[gpui::test]
+    async fn test_force_add_and_remove_line_comments(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        let mut cx = EditorTestContext::new(cx).await;
+        let language = Arc::new(Language::new(
+            LanguageConfig {
+                line_comments: vec!["// ".into()],
+                ..Default::default()
+            },
+            Some(tree_sitter_rust::LANGUAGE.into()),
+        ));
+        cx.update_buffer(|buffer, cx| buffer.set_language(Some(language), cx));
+
+        // Force-add must add another prefix even when every line is already
+        // commented, and must not add markers to intervening empty lines.
+        cx.set_state("«// a();\n\n// b();ˇ»");
+        cx.update_editor(|e, window, cx| e.add_line_comments(&AddLineComments, window, cx));
+        assert_eq!(cx.buffer_text(), "// // a();\n\n// // b();");
+        cx.update_editor(|e, window, cx| e.remove_line_comments(&RemoveLineComments, window, cx));
+        assert_eq!(cx.buffer_text(), "// a();\n\n// b();");
+
+        // Force-remove must remove a prefix from commented lines in a mixed
+        // selection, without adding one to the uncommented lines.
+        cx.set_state("«// a();\nb();\n\n// c();ˇ»");
+        cx.update_editor(|e, window, cx| e.remove_line_comments(&RemoveLineComments, window, cx));
+        assert_eq!(cx.buffer_text(), "a();\nb();\n\nc();");
+        cx.update_editor(|e, window, cx| e.remove_line_comments(&RemoveLineComments, window, cx));
+        assert_eq!(cx.buffer_text(), "a();\nb();\n\nc();");
+
+        // The ordinary toggle must retain its old behavior.
+        cx.set_state("«// a();\n// b();ˇ»");
+        cx.update_editor(|e, window, cx| e.toggle_comments(&ToggleComments::default(), window, cx));
+        assert_eq!(cx.buffer_text(), "a();\nb();");
+
+        // A selection ending at column zero excludes that final line.
+        cx.set_state("«a();\nˇ»b();");
+        cx.update_editor(|e, window, cx| e.add_line_comments(&AddLineComments, window, cx));
+        assert_eq!(cx.buffer_text(), "// a();\nb();");
+    }
+}
