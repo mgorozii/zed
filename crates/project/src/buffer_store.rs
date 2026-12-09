@@ -487,6 +487,13 @@ impl LocalBufferStore {
                 let open = this.get_by_path(&project_path).is_some();
                 let absolute = snapshot.absolutize(path);
                 if matches!(change, PathChange::Removed) {
+                    // Worktree entry IDs survive identifiable filesystem moves.
+                    if let Some(entry) = snapshot.entry_for_id(*entry_id)
+                        && entry.path != *path
+                        && !entry.is_private && !entry.is_external && !entry.is_ignored
+                    {
+                        history.record_move(absolute.clone(), snapshot.absolutize(&entry.path));
+                    }
                     history.record_disk(absolute, true);
                 } else if !open && snapshot.entry_for_path(path).is_some_and(|entry| {
                     entry.is_file() && !entry.is_ignored && !entry.is_external
@@ -925,6 +932,14 @@ impl BufferStore {
             non_searchable_buffers: Default::default(),
             worktree_store,
             project_search: Default::default(),
+        }
+    }
+
+    pub(crate) fn record_local_history_move(&self, from: std::path::PathBuf, to: std::path::PathBuf) {
+        if let BufferStoreState::Local(local) = &self.state
+            && let Some(history) = &local.local_history
+        {
+            history.record_move(from, to);
         }
     }
 
