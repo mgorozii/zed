@@ -11,9 +11,27 @@ use std::{path::PathBuf, sync::Arc, ops::Range};
 use ui::{Button, Label, prelude::*};
 
 pub fn open(scope: PathBuf, project: Entity<Project>, cx: &mut App) {
-    if !project.read(cx).is_local() {
+    // The editor always supplies a file, including an unsaved or deleted file.
+    open_paths(vec![(scope, true)], project, cx);
+}
+
+pub fn open_paths(paths: Vec<(PathBuf, bool)>, project: Entity<Project>, cx: &mut App) {
+    if !project.read(cx).is_local() || paths.is_empty() {
         return;
     }
+    let file_scope = paths.len() == 1 && paths[0].1;
+    let scopes = paths.into_iter().map(|(path, _)| path).collect::<Vec<_>>();
+    let Some(scope) = scopes[0].ancestors().find(|ancestor| scopes.iter().all(|path| path.starts_with(ancestor))).map(|path| path.to_owned()) else {
+        // Different Windows volumes have no common ancestor. Open one window
+        // per selection rather than silently dropping any of them.
+        for scope in scopes {
+            let is_file = project.read(cx).find_worktree(&scope, cx).and_then(|(worktree, path)| {
+                worktree.read(cx).entry_for_path(&path).map(|entry| entry.is_file())
+            }).unwrap_or(true);
+            open_paths(vec![(scope, is_file)], project.clone(), cx);
+        }
+        return;
+    };
     cx.open_window(
         WindowOptions {
             titlebar: Some(TitlebarOptions {
@@ -24,13 +42,14 @@ pub fn open(scope: PathBuf, project: Entity<Project>, cx: &mut App) {
             ..Default::default()
         },
         move |window, cx| {
-            cx.new(|cx| HistoryView::new(scope, project, window, cx))
+            cx.new(|cx| HistoryView::new(scope, scopes, file_scope, project, window, cx))
         },
     ).detach_and_log_err(cx);
 }
 
 struct Preview {
     entry: TimelineEntry,
+    target: PathBuf,
     historical: String,
     current: String,
     disk: Option<Vec<u8>>,
@@ -49,6 +68,8 @@ struct PreparedFile {
 
 struct HistoryView {
     scope: PathBuf,
+    scopes: Vec<PathBuf>,
+    file_scope: bool,
     project: Entity<Project>,
     entries: Vec<TimelineEntry>,
     selected: Option<usize>,
@@ -67,9 +88,11 @@ struct HistoryView {
 }
 
 impl HistoryView {
-    fn new(scope: PathBuf, project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(scope: PathBuf, scopes: Vec<PathBuf>, file_scope: bool, project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             scope,
+            scopes,
+            file_scope,
             project,
             entries: Vec::new(),
             selected: None,
@@ -161,14 +184,26 @@ impl HistoryView {
         self.busy = true;
         self.status = "Loading history…".into();
         let scope = self.scope.clone();
+        let scopes = self.scopes.clone();
+        let file_scope = self.file_scope;
         let query = self.search_input.read(cx).text(cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
                 LocalHistory::flush_pending().await?;
                 cx.background_spawn(async move {
                     let history = LocalHistory::default_location();
-                    let entries = if query.is_empty() { history.timeline(&scope)? } else { history.search(&scope, &query)? };
-                    Ok::<_, std::io::Error>((entries, history.labels(&scope)?))
+                    let mut entries = if file_scope { history.file_timeline(&scope)? } else { history.timeline_for_scopes(&scopes)? };
+                    if !query.is_empty() {
+                        let mut filtered = Vec::new();
+                        for entry in entries {
+                            if !entry.revision.is_deleted() && String::from_utf8(entry.revision.read()?).is_ok_and(|text| text.contains(&query)) {
+                                filtered.push(entry);
+                            }
+                        }
+                        entries = filtered;
+                    }
+                    let labels = history.labels(&scope)?.into_iter().filter(|label| scopes.iter().any(|scope| scope.starts_with(&label.scope) || label.scope.starts_with(scope))).collect();
+                    Ok::<_, std::io::Error>((entries, labels))
                 }).await
             }.await;
             this.update_in(cx, |this, window, cx| {
@@ -202,8 +237,8 @@ impl HistoryView {
         self.preview = None;
         self.busy = true;
         self.status = "Loading revision…".into();
-        let source = entry.source.clone();
-        let comparison = self.compare_to.clone().filter(|other| other.source == entry.source);
+        let source = if self.file_scope { self.scope.clone() } else { entry.source.clone() };
+        let comparison = self.compare_to.clone().filter(|other| self.file_scope || other.source == entry.source);
         if comparison.is_none() { self.compare_to = None; }
         // Prefer live text from the project, including changes not yet saved to disk.
         let open_text = self.project.read(cx).find_worktree(&source, cx).and_then(|(worktree, path)| {
@@ -232,7 +267,7 @@ impl HistoryView {
                 text::LineEnding::normalize(&mut current);
                 let edits = language::text_diff(&current, &historical);
                 let diff = language::unified_diff(&historical, &current);
-                Ok::<_, anyhow::Error>((Preview { entry, historical, current, disk, edits }, diff))
+                Ok::<_, anyhow::Error>((Preview { entry, target: source, historical, current, disk, edits }, diff))
             }).await;
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
@@ -266,7 +301,7 @@ impl HistoryView {
     fn export_patch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy { return; }
         let Some(preview) = &self.preview else { return };
-        let source = preview.entry.source.clone();
+        let source = preview.target.clone();
         let old = if preview.entry.revision.is_deleted() { None } else { Some(preview.historical.as_bytes().to_vec()) };
         let new = if let Some(comparison) = &self.compare_to {
             if comparison.revision.is_deleted() { None } else { Some(preview.current.as_bytes().to_vec()) }
@@ -313,6 +348,8 @@ impl HistoryView {
         if self.busy { return; }
         let Some(timestamp) = self.selected_timestamp() else { return };
         let scope = self.scope.clone();
+        let scopes = self.scopes.clone();
+        let file_scope = self.file_scope;
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: false, directories: true, multiple: false,
             prompt: Some("Choose a parent folder for a recovered copy".into()),
@@ -326,7 +363,12 @@ impl HistoryView {
                 };
                 LocalHistory::flush_pending().await?;
                 let folder = cx.background_spawn(async move {
-                    LocalHistory::default_location().export_at(&scope, timestamp, &parent)
+                    let history = LocalHistory::default_location();
+                    if file_scope {
+                        history.export_states(&scope, history.file_state_at(&scope, timestamp)?, &parent)
+                    } else {
+                        history.export_scopes_at(&scope, &scopes, timestamp, &parent)
+                    }
                 }).await?;
                 Ok(Some(folder))
             }.await;
@@ -353,6 +395,8 @@ impl HistoryView {
         if self.busy { return; }
         let Some(timestamp) = self.selected_timestamp() else { return };
         let scope = self.scope.clone();
+        let scopes = self.scopes.clone();
+        let file_scope = self.file_scope;
         let project = self.project.clone();
         self.busy = true;
         self.status = "Preparing recovery plan…".into();
@@ -360,7 +404,8 @@ impl HistoryView {
             let result = async {
                 LocalHistory::flush_pending().await?;
                 let targets = cx.background_spawn(async move {
-                    let states = LocalHistory::default_location().state_at(&scope, timestamp)?;
+                    let history = LocalHistory::default_location();
+                    let states = if file_scope { history.file_state_at(&scope, timestamp)? } else { history.state_at_scopes(&scopes, timestamp)? };
                     states.into_iter().map(|(source, revision)| {
                         let mut historical = String::from_utf8(revision.read()?).map_err(|_| {
                             anyhow::anyhow!("{} is not UTF-8; use export to recover its bytes", source.display())
@@ -481,7 +526,7 @@ impl HistoryView {
         if self.busy { return; }
         let Some(preview) = &self.preview else { return };
         if preview.entry.revision.is_deleted() || self.compare_to.is_some() { return; }
-        let source = preview.entry.source.clone();
+        let source = preview.target.clone();
         let expected = preview.current.clone();
         let expected_disk = preview.disk.clone();
         let replacement = if let Some(index) = fragment {
@@ -593,7 +638,7 @@ impl Render for HistoryView {
             .size_full()
             .bg(background)
             .child(h_flex().p_2().gap_2()
-                .child(Label::new(format!("Local History · {}", self.scope.display())))
+                .child(Label::new(if self.scopes.len() == 1 { format!("Local History · {}", self.scope.display()) } else { format!("Local History · {} selected paths", self.scopes.len()) }))
                 .child(Button::new("refresh", "Refresh").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))))
                 .child(Button::new("export", "Recover point in time to folder…").disabled(self.busy || !has_timestamp).on_click(cx.listener(|this, _, window, cx| this.export(window, cx))))
                 .child(Button::new("restore-scope", "Recover tracked files here…").disabled(self.busy || !has_timestamp).on_click(cx.listener(|this, _, window, cx| this.restore_scope(window, cx))))
