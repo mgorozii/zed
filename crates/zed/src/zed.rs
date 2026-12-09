@@ -6027,6 +6027,221 @@ mod tests {
         }
     }
 
+    /// Resolve the compatibility bindings in realistic context stacks. A wrong
+    /// lower-priority action must not run when the intended action propagates.
+    #[gpui::test]
+    fn test_keymap_compatibility_daily_workflow(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+
+        for (default, overlay, key, context, expected, forbidden) in [
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/jetbrains.json",
+                "cmd-alt-/",
+                "Workspace > Pane > Editor",
+                "editor::ToggleBlockComments",
+                None,
+            ),
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/jetbrains.json",
+                "ctrl-cmd-g",
+                "Workspace > Pane > Editor",
+                "editor::SelectAllMatches",
+                Some("editor::SelectPrevious"),
+            ),
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/jetbrains.json",
+                "f1",
+                "Workspace > Pane > Editor",
+                "editor::Hover",
+                None,
+            ),
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/jetbrains.json",
+                "cmd-s",
+                "Workspace > Pane > Editor",
+                "workspace::SaveAll",
+                Some("workspace::Save"),
+            ),
+            (
+                "keymaps/default-linux.json",
+                "keymaps/linux/jetbrains.json",
+                "ctrl-shift-/",
+                "Workspace > Pane > Editor",
+                "editor::ToggleBlockComments",
+                None,
+            ),
+            (
+                "keymaps/default-windows.json",
+                "keymaps/linux/jetbrains.json",
+                "ctrl-shift-/",
+                "Workspace > Pane > Editor",
+                "editor::ToggleBlockComments",
+                None,
+            ),
+            (
+                "keymaps/default-linux.json",
+                "keymaps/linux/jetbrains.json",
+                "ctrl-alt-shift-j",
+                "Workspace > Pane > Editor",
+                "editor::SelectAllMatches",
+                None,
+            ),
+            (
+                "keymaps/default-windows.json",
+                "keymaps/linux/jetbrains.json",
+                "ctrl-alt-shift-j",
+                "Workspace > Pane > Editor",
+                "editor::SelectAllMatches",
+                None,
+            ),
+            (
+                "keymaps/default-linux.json",
+                "keymaps/linux/jetbrains.json",
+                "alt-shift-j",
+                "Workspace > Pane > Editor",
+                "editor::UndoSelection",
+                Some("editor::SelectPrevious"),
+            ),
+            (
+                "keymaps/default-windows.json",
+                "keymaps/linux/jetbrains.json",
+                "alt-shift-j",
+                "Workspace > Pane > Editor",
+                "editor::UndoSelection",
+                Some("editor::SelectPrevious"),
+            ),
+            (
+                "keymaps/default-linux.json",
+                "keymaps/linux/jetbrains.json",
+                "ctrl-s",
+                "Workspace > Pane > Editor",
+                "workspace::SaveAll",
+                Some("workspace::Save"),
+            ),
+            (
+                "keymaps/default-windows.json",
+                "keymaps/linux/jetbrains.json",
+                "ctrl-s",
+                "Workspace > Pane > Editor",
+                "workspace::SaveAll",
+                Some("workspace::Save"),
+            ),
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/jetbrains.json",
+                "cmd-shift-[",
+                "Workspace > Pane",
+                "pane::ActivatePreviousItem",
+                None,
+            ),
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/jetbrains.json",
+                "cmd-shift-]",
+                "Workspace > Pane",
+                "pane::ActivateNextItem",
+                None,
+            ),
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/vscode.json",
+                "shift-f12",
+                "Workspace > Pane > Editor",
+                "editor::FindAllReferences",
+                Some("editor::GoToImplementation"),
+            ),
+            (
+                "keymaps/default-linux.json",
+                "keymaps/linux/vscode.json",
+                "shift-f12",
+                "Workspace > Pane > Editor",
+                "editor::FindAllReferences",
+                Some("editor::GoToImplementation"),
+            ),
+            (
+                "keymaps/default-windows.json",
+                "keymaps/linux/vscode.json",
+                "shift-f12",
+                "Workspace > Pane > Editor",
+                "editor::FindAllReferences",
+                None,
+            ),
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/vscode.json",
+                "f1",
+                "Workspace",
+                "command_palette::Toggle",
+                None,
+            ),
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/vscode.json",
+                "cmd-shift-p",
+                "Workspace",
+                "command_palette::Toggle",
+                None,
+            ),
+            (
+                "keymaps/default-linux.json",
+                "keymaps/linux/vscode.json",
+                "ctrl-shift-p",
+                "Workspace",
+                "command_palette::Toggle",
+                None,
+            ),
+            (
+                "keymaps/default-windows.json",
+                "keymaps/linux/vscode.json",
+                "ctrl-shift-p",
+                "Workspace",
+                "command_palette::Toggle",
+                None,
+            ),
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/vscode.json",
+                "cmd-s",
+                "Workspace > Pane > Editor",
+                "workspace::Save",
+                None,
+            ),
+            (
+                "keymaps/default-linux.json",
+                "keymaps/linux/vscode.json",
+                "ctrl-s",
+                "Workspace > Pane > Editor",
+                "workspace::Save",
+                None,
+            ),
+            (
+                "keymaps/default-windows.json",
+                "keymaps/linux/vscode.json",
+                "ctrl-s",
+                "Workspace > Pane > Editor",
+                "workspace::Save",
+                None,
+            ),
+        ] {
+            let bindings = base_keymap_bindings_for(default, overlay, key, context, cx);
+            assert_eq!(
+                bindings.first().map(String::as_str),
+                Some(expected),
+                "{default} + {overlay}: {key} in {context}: {bindings:?}",
+            );
+            if let Some(forbidden) = forbidden {
+                assert!(
+                    !bindings.iter().any(|binding| binding == forbidden),
+                    "{overlay}: {key} must not fall through to {forbidden}: {bindings:?}",
+                );
+            }
+        }
+    }
+
     #[gpui::test]
     async fn test_base_keymap(cx: &mut gpui::TestAppContext) {
         let executor = cx.executor();
