@@ -2910,8 +2910,10 @@ assets/keymaps/macos/jetbrains.json	3	Editor	false	bindings	cmd-+	editor::Unfold
 assets/keymaps/macos/jetbrains.json	3	Editor	false	bindings	alt-shift-g	editor::SplitSelectionIntoLines	
 assets/keymaps/macos/jetbrains.json	3	Editor	false	bindings	ctrl-g	editor::SelectNext	[{"replace_newest":false}]
 assets/keymaps/macos/jetbrains.json	3	Editor	false	bindings	ctrl-shift-g	editor::UndoSelection	
-assets/keymaps/macos/jetbrains.json	3	Editor	false	bindings	ctrl-cmd-g	editor::SelectPrevious	[{"replace_newest":false}]
+assets/keymaps/macos/jetbrains.json	3	Editor	false	bindings	ctrl-cmd-g	editor::SelectAllMatches	
 assets/keymaps/macos/jetbrains.json	3	Editor	false	bindings	cmd-/	editor::ToggleComments	[{"advance_downwards":true,"comment_empty_lines":true}]
+assets/keymaps/macos/jetbrains.json	3	Editor	false	bindings	cmd-alt-/	editor::ToggleBlockComments	
+assets/keymaps/macos/jetbrains.json	3	Editor	false	bindings	f1	editor::Hover	
 assets/keymaps/macos/jetbrains.json	3	Editor	false	bindings	alt-up	editor::SelectLargerSyntaxNode	
 assets/keymaps/macos/jetbrains.json	3	Editor	false	bindings	alt-down	editor::SelectSmallerSyntaxNode	
 assets/keymaps/macos/jetbrains.json	3	Editor	false	bindings	shift-alt-up	editor::MoveLineUp	
@@ -2966,6 +2968,8 @@ assets/keymaps/macos/jetbrains.json	8	BufferSearchBar || ProjectSearchBar	false	
 assets/keymaps/macos/jetbrains.json	8	BufferSearchBar || ProjectSearchBar	false	bindings	ctrl-alt-e	search::ToggleSelection	
 assets/keymaps/macos/jetbrains.json	8	BufferSearchBar || ProjectSearchBar	false	bindings	ctrl-alt-w	search::ToggleWholeWord	
 assets/keymaps/macos/jetbrains.json	8	BufferSearchBar || ProjectSearchBar	false	bindings	ctrl-alt-x	search::ToggleRegex	
+assets/keymaps/macos/jetbrains.json	9	Workspace	false	unbind	cmd-s	workspace::Save	
+assets/keymaps/macos/jetbrains.json	9	Workspace	false	bindings	cmd-s	workspace::SaveAll	
 assets/keymaps/macos/jetbrains.json	9	Workspace	false	bindings	cmd-shift-f12	workspace::ToggleAllDocks	
 assets/keymaps/macos/jetbrains.json	9	Workspace	false	bindings	cmd-shift-r	pane::DeploySearch	[{"replace_enabled":true}]
 assets/keymaps/macos/jetbrains.json	9	Workspace	false	bindings	ctrl-alt-r	task::Spawn	
@@ -2996,6 +3000,8 @@ assets/keymaps/macos/jetbrains.json	10	Pane	false	bindings	cmd-9
 assets/keymaps/macos/jetbrains.json	10	Pane	false	bindings	cmd-0	git_panel::ToggleFocus	
 assets/keymaps/macos/jetbrains.json	11	Workspace || Editor	false	bindings	alt-f12	terminal_panel::Toggle	
 assets/keymaps/macos/jetbrains.json	11	Workspace || Editor	false	bindings	cmd-shift-k	git::Push	
+assets/keymaps/macos/jetbrains.json	12	Pane	false	bindings	cmd-shift-[	pane::ActivatePreviousItem	
+assets/keymaps/macos/jetbrains.json	12	Pane	false	bindings	cmd-shift-]	pane::ActivateNextItem	
 assets/keymaps/macos/jetbrains.json	12	Pane	false	bindings	cmd-alt-left	pane::GoBack	
 assets/keymaps/macos/jetbrains.json	12	Pane	false	bindings	cmd-alt-right	pane::GoForward	
 assets/keymaps/macos/jetbrains.json	12	Pane	false	bindings	alt-left	pane::ActivatePreviousItem	
@@ -3050,8 +3056,10 @@ assets/keymaps/linux/jetbrains.json	2	Editor	false	bindings	ctrl-alt-enter	edito
 assets/keymaps/linux/jetbrains.json	2	Editor	false	bindings	shift-enter	editor::NewlineBelow	
 assets/keymaps/linux/jetbrains.json	2	Editor	false	bindings	alt-shift-g	editor::SplitSelectionIntoLines	
 assets/keymaps/linux/jetbrains.json	2	Editor	false	bindings	alt-j	editor::SelectNext	[{"replace_newest":false}]
-assets/keymaps/linux/jetbrains.json	2	Editor	false	bindings	alt-shift-j	editor::SelectPrevious	[{"replace_newest":false}]
+assets/keymaps/linux/jetbrains.json	2	Editor	false	bindings	alt-shift-j	editor::UndoSelection	
+assets/keymaps/linux/jetbrains.json	2	Editor	false	bindings	ctrl-alt-shift-j	editor::SelectAllMatches	
 assets/keymaps/linux/jetbrains.json	2	Editor	false	bindings	ctrl-/	editor::ToggleComments	[{"advance_downwards":true,"comment_empty_lines":true}]
+assets/keymaps/linux/jetbrains.json	2	Editor	false	bindings	ctrl-shift-/	editor::ToggleBlockComments	
 assets/keymaps/linux/jetbrains.json	2	Editor	false	bindings	ctrl-w	editor::SelectLargerSyntaxNode	
 assets/keymaps/linux/jetbrains.json	2	Editor	false	bindings	ctrl-shift-w	editor::SelectSmallerSyntaxNode	
 assets/keymaps/linux/jetbrains.json	2	Editor	false	bindings	shift-alt-up	editor::MoveLineUp	
@@ -3103,6 +3111,8 @@ assets/keymaps/linux/jetbrains.json	7	BufferSearchBar || ProjectSearchBar	false	
 assets/keymaps/linux/jetbrains.json	7	BufferSearchBar || ProjectSearchBar	false	bindings	alt-e	search::ToggleSelection	
 assets/keymaps/linux/jetbrains.json	7	BufferSearchBar || ProjectSearchBar	false	bindings	alt-x	search::ToggleRegex	
 assets/keymaps/linux/jetbrains.json	7	BufferSearchBar || ProjectSearchBar	false	bindings	alt-w	search::ToggleWholeWord	
+assets/keymaps/linux/jetbrains.json	8	Workspace	false	unbind	ctrl-s	workspace::Save	
+assets/keymaps/linux/jetbrains.json	8	Workspace	false	bindings	ctrl-s	workspace::SaveAll	
 assets/keymaps/linux/jetbrains.json	8	Workspace	false	bindings	ctrl-shift-f12	workspace::ToggleAllDocks	
 assets/keymaps/linux/jetbrains.json	8	Workspace	false	bindings	ctrl-shift-r	pane::DeploySearch	[{"replace_enabled":true}]
 assets/keymaps/linux/jetbrains.json	8	Workspace	false	bindings	alt-shift-f10	task::Spawn	
@@ -3161,6 +3171,8 @@ assets/keymaps/linux/jetbrains.json	21		false	bindings	shift-escape	workspace::C
 assets/keymaps/linux/jetbrains.json	22	Editor && mode == auto_height	false	bindings	escape	editor::Cancel	
 assets/keymaps/linux/jetbrains.json	23	CallHierarchyPicker > Picker > Editor	false	bindings	ctrl-alt-h	call_hierarchy::ToggleDirection	
 assets/keymaps/linux/jetbrains.json	23	CallHierarchyPicker > Picker > Editor	false	bindings	ctrl-k		
+assets/keymaps/macos/vscode.json	1	Editor	true	unbind	shift-f12	editor::GoToImplementation	
+assets/keymaps/macos/vscode.json	1	Editor	true	bindings	shift-f12	editor::FindAllReferences	
 assets/keymaps/macos/vscode.json	1	Editor	true	bindings	shift-alt-f	editor::Format	
 assets/keymaps/macos/vscode.json	1	Editor	true	bindings	cmd-k cmd-f	editor::FormatSelections	
 assets/keymaps/macos/vscode.json	1	Editor	true	bindings	shift-alt-i	editor::SplitSelectionIntoLines	
@@ -3168,7 +3180,8 @@ assets/keymaps/macos/vscode.json	1	Editor	true	bindings	alt-z	editor::ToggleSoft
 assets/keymaps/macos/vscode.json	1	Editor	true	bindings	cmd-shift-space	editor::ShowSignatureHelp	
 assets/keymaps/macos/vscode.json	1	Editor	true	bindings	ctrl-shift-cmd-right	editor::SelectLargerSyntaxNode	
 assets/keymaps/macos/vscode.json	1	Editor	true	bindings	ctrl-shift-cmd-left	editor::SelectSmallerSyntaxNode	
-assets/keymaps/macos/vscode.json	1	Editor	true	bindings	cmd-k cmd-c	editor::ToggleComments	[{"advance_downwards":false,"comment_empty_lines":false}]
+assets/keymaps/macos/vscode.json	1	Editor	true	bindings	cmd-k cmd-c	editor::AddLineComments	
+assets/keymaps/macos/vscode.json	1	Editor	true	bindings	cmd-k cmd-u	editor::RemoveLineComments	
 assets/keymaps/macos/vscode.json	1	Editor	true	bindings	cmd-/	editor::ToggleComments	[{"advance_downwards":false,"comment_empty_lines":false}]
 assets/keymaps/macos/vscode.json	1	Editor	true	bindings	cmd-k f12	editor::GoToDefinitionSplit	
 assets/keymaps/macos/vscode.json	2	Editor && mode == full	true	bindings	cmd-k z	workspace::ToggleCenteredLayout	
@@ -3178,6 +3191,7 @@ assets/keymaps/macos/vscode.json	3	!AcpThread > Editor && mode == full	true	bind
 assets/keymaps/macos/vscode.json	4	Terminal	true	bindings	cmd-i	assistant::InlineAssist	
 assets/keymaps/macos/vscode.json	4	Terminal	true	bindings	ctrl-enter		
 assets/keymaps/macos/vscode.json	5	BufferSearchBar || ProjectSearchBar	true	bindings	alt-cmd-r	search::ToggleRegex	
+assets/keymaps/macos/vscode.json	6	Workspace	true	bindings	f1	command_palette::Toggle	
 assets/keymaps/macos/vscode.json	6	Workspace	true	bindings	f5	debugger::Start	
 assets/keymaps/macos/vscode.json	6	Workspace	true	bindings	ctrl-cmd-i	agent::ToggleFocus	
 assets/keymaps/macos/vscode.json	7	Workspace && debugger_running	true	bindings	f5		
@@ -3185,13 +3199,16 @@ assets/keymaps/macos/vscode.json	8	Workspace && debugger_stopped	true	bindings	f
 assets/keymaps/macos/vscode.json	9	Workspace && debugger_session	true	bindings	f10	debugger::StepOver	
 assets/keymaps/macos/vscode.json	9	Workspace && debugger_session	true	bindings	f11	debugger::StepInto	
 assets/keymaps/macos/vscode.json	10	CallHierarchyPicker > Picker > Editor	true	bindings	shift-alt-h	call_hierarchy::ToggleDirection	
+assets/keymaps/linux/vscode.json	1	Editor	true	unbind	shift-f12	editor::GoToImplementation	
+assets/keymaps/linux/vscode.json	1	Editor	true	bindings	shift-f12	editor::FindAllReferences	
 assets/keymaps/linux/vscode.json	1	Editor	true	bindings	shift-alt-f	editor::Format	
 assets/keymaps/linux/vscode.json	1	Editor	true	bindings	ctrl-k ctrl-f	editor::FormatSelections	
 assets/keymaps/linux/vscode.json	1	Editor	true	bindings	shift-alt-i	editor::SplitSelectionIntoLines	
 assets/keymaps/linux/vscode.json	1	Editor	true	bindings	alt-z	editor::ToggleSoftWrap	
 assets/keymaps/linux/vscode.json	1	Editor	true	bindings	ctrl-shift-space	editor::ShowSignatureHelp	
 assets/keymaps/linux/vscode.json	1	Editor	true	bindings	ctrl-shift-a	editor::ToggleBlockComments	
-assets/keymaps/linux/vscode.json	1	Editor	true	bindings	ctrl-k ctrl-c	editor::ToggleComments	[{"advance_downwards":false,"comment_empty_lines":false}]
+assets/keymaps/linux/vscode.json	1	Editor	true	bindings	ctrl-k ctrl-c	editor::AddLineComments	
+assets/keymaps/linux/vscode.json	1	Editor	true	bindings	ctrl-k ctrl-u	editor::RemoveLineComments	
 assets/keymaps/linux/vscode.json	1	Editor	true	bindings	ctrl-/	editor::ToggleComments	[{"advance_downwards":false,"comment_empty_lines":false}]
 assets/keymaps/linux/vscode.json	1	Editor	true	bindings	ctrl-k f12	editor::GoToDefinitionSplit	
 assets/keymaps/linux/vscode.json	2	Editor && mode == full	true	bindings	ctrl-k z	workspace::ToggleCenteredLayout	
