@@ -45,7 +45,11 @@ pub fn open_paths(paths: Vec<(PathBuf, bool)>, project: Entity<Project>, cx: &mu
             ..Default::default()
         },
         move |window, cx| {
-            cx.new(|cx| HistoryView::new(scope, scopes, file_scope, project, window, cx))
+            cx.new(|cx| {
+                let mut view = HistoryView::new(scope, scopes, file_scope, project, window, cx);
+                view.refresh(window, cx);
+                view
+            })
         },
     ).detach_and_log_err(cx);
 }
@@ -112,7 +116,7 @@ struct HistoryView {
 
 impl HistoryView {
     fn new(scope: PathBuf, scopes: Vec<PathBuf>, file_scope: bool, project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut this = Self {
+        let this = Self {
             scope,
             scopes,
             file_scope,
@@ -169,7 +173,6 @@ impl HistoryView {
                 });
             }
         }).detach();
-        this.refresh(window, cx);
         this
     }
 
@@ -197,10 +200,9 @@ impl HistoryView {
         }
     }
 
-    fn show_hunks(&mut self, preview: &Preview, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_hunks(&mut self, old_text: &str, current_text: &str, hunks: &[HistoryHunk], allow_restore: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_diff_blocks(cx);
         let view = cx.weak_entity();
-        let allow_restore = self.compare_to.is_none() && !preview.entry.revision.is_deleted();
         for (historical, editor, blocks) in [
             (true, &self.old_editor, &mut self.old_blocks),
             (false, &self.current_editor, &mut self.current_blocks),
@@ -208,11 +210,11 @@ impl HistoryView {
             *blocks = editor.update(cx, |editor, cx| {
                 let snapshot = editor.buffer().read(cx).snapshot(cx);
                 let mut properties = Vec::new();
-                for (index, hunk) in preview.hunks.iter().enumerate() {
+                for (index, hunk) in hunks.iter().enumerate() {
                     let (rows, bytes, other_rows, content) = if historical {
-                        (&hunk.historical_rows, &hunk.historical_bytes, &hunk.current_rows, &preview.historical)
+                        (&hunk.historical_rows, &hunk.historical_bytes, &hunk.current_rows, old_text)
                     } else {
-                        (&hunk.current_rows, &hunk.current_bytes, &hunk.historical_rows, &preview.current)
+                        (&hunk.current_rows, &hunk.current_bytes, &hunk.historical_rows, current_text)
                     };
                     let start = snapshot.anchor_before(MultiBufferOffset(bytes.start));
                     let end = snapshot.anchor_after(MultiBufferOffset(bytes.end));
@@ -449,7 +451,7 @@ impl HistoryView {
                         Self::set_preview_text(&this.old_editor, preview.historical.clone(), window, cx);
                         Self::set_preview_text(&this.current_editor, preview.current.clone(), window, cx);
                         Self::set_preview_text(&this.diff_editor, diff, window, cx);
-                        this.show_hunks(&preview, window, cx);
+                        this.show_hunks(&preview.historical, &preview.current, &preview.hunks, this.compare_to.is_none() && !preview.entry.revision.is_deleted(), window, cx);
                         this.status = format!("{} changes · {}", preview.hunks.len(), preview.entry.source.display());
                         this.preview = Some(preview);
                     }
@@ -1060,5 +1062,38 @@ impl Render for HistoryView {
                                 })))
                         })))))
             .child(div().p_2().border_t_1().border_color(border).child(Label::new(self.status.clone())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor_tests::init_test;
+
+    #[gpui::test]
+    async fn test_local_history_diff_blocks_preserve_selectable_source_text(cx: &mut gpui::TestAppContext) {
+        init_test(cx, |_| {});
+        let fs = project::FakeFs::new(cx.executor());
+        let root = if cfg!(windows) { PathBuf::from("C:\\history-test") } else { PathBuf::from("/history-test") };
+        fs.insert_tree(&root, serde_json::json!({ "file": "" })).await;
+        let project = Project::test(fs, [&root], cx).await;
+        let path = root.join("file");
+        let view = cx.add_window(|window, cx| HistoryView::new(path.clone(), vec![path], true, project, window, cx));
+        view.update(cx, |view, window, cx| {
+            let old = "same\nold\nextra\nlast\n";
+            let current = "same\nnew\nlast\n";
+            let hunks = history_hunks(current, old);
+            HistoryView::set_preview_text(&view.old_editor, old.to_owned(), window, cx);
+            HistoryView::set_preview_text(&view.current_editor, current.to_owned(), window, cx);
+            view.show_hunks(old, current, &hunks, true, window, cx);
+            assert!(!view.old_blocks.is_empty());
+            assert!(view.current_blocks.len() > view.old_blocks.len());
+            assert_eq!(view.old_editor.read(cx).text(cx), old);
+            assert_eq!(view.current_editor.read(cx).text(cx), current);
+            assert!(view.old_editor.read(cx).highlighted_rows::<HistoryDiffHighlight>(cx).next().is_some());
+            view.clear_diff_blocks(cx);
+            assert!(view.old_blocks.is_empty());
+            assert!(view.current_blocks.is_empty());
+        }).unwrap();
     }
 }
