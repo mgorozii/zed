@@ -601,6 +601,7 @@ impl EditorElement {
         register_action(editor, window, Editor::show_completions);
         register_action(editor, window, Editor::show_word_completions);
         register_action(editor, window, Editor::toggle_code_actions);
+        register_action(editor, window, Editor::refactor_this);
         register_action(editor, window, Editor::open_excerpts);
         register_action(editor, window, Editor::open_excerpts_in_split);
         register_action(editor, window, Editor::toggle_soft_wrap);
@@ -715,6 +716,7 @@ impl EditorElement {
             register_action(editor, window, Editor::newline);
             register_action(editor, window, Editor::newline_above);
             register_action(editor, window, Editor::newline_below);
+            register_action(editor, window, Editor::complete_current_statement);
             register_action(editor, window, Editor::backspace);
             register_action(editor, window, Editor::delete);
             register_action(editor, window, Editor::tab);
