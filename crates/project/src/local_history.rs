@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{OnceLock, mpsc},
     time::{SystemTime, UNIX_EPOCH},
@@ -26,6 +26,7 @@ pub struct Revision {
     checksum: Option<String>,
     deleted: bool,
     created: bool,
+    compressed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -89,7 +90,22 @@ impl Revision {
         if self.deleted {
             return Err(io::Error::new(io::ErrorKind::NotFound, "file was deleted"));
         }
-        let bytes = fs::read(&self.path)?;
+        let bytes = if self.compressed {
+            let mut file = fs::File::open(&self.path)?;
+            let mut length = [0u8; 8];
+            file.read_exact(&mut length)?;
+            let length = u64::from_le_bytes(length);
+            let limit = length.checked_add(1).ok_or_else(|| io::Error::other("invalid compressed snapshot length"))?;
+            let mut decoder = zstd::stream::read::Decoder::new(file)?.take(limit);
+            let mut bytes = Vec::new();
+            decoder.read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != length {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "compressed snapshot length mismatch"));
+            }
+            bytes
+        } else {
+            fs::read(&self.path)?
+        };
         if let Some(expected) = &self.checksum
             && &format!("{:x}", Sha256::digest(&bytes)) != expected
         {
@@ -115,7 +131,12 @@ impl LocalHistory {
     /// Checkpoint live contents before a user-requested rollback.
     pub fn checkpoint(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
         let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        self.record(path, contents, timestamp)
+        self.record_state(path, Some(contents), timestamp, false, true)
+    }
+
+    pub fn checkpoint_absent(&self, path: &Path) -> io::Result<()> {
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        self.record_state(path, None, timestamp, false, true)
     }
 
     /// The absolute source path is hashed to avoid filesystem name limits,
@@ -139,6 +160,7 @@ impl LocalHistory {
             }
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
+            let (name, compressed) = name.strip_suffix(".zst").map_or((name, false), |name| (name, true));
             let (stem, deleted, created) = if let Some(stem) = name.strip_suffix(".snapshot") {
                 (stem, false, false)
             } else if let Some(stem) = name.strip_suffix(".deleted") {
@@ -154,7 +176,7 @@ impl LocalHistory {
                 None => (stem, None), // legacy v1 snapshot
             };
             let Ok(timestamp_nanos) = timestamp.parse::<u128>() else { continue };
-            revisions.push(Revision { timestamp_nanos, path: entry.path(), checksum, deleted, created });
+            revisions.push(Revision { timestamp_nanos, path: entry.path(), checksum, deleted, created, compressed });
         }
         revisions.sort_unstable_by_key(|revision| revision.timestamp_nanos);
         Ok(revisions)
@@ -222,6 +244,7 @@ impl LocalHistory {
                     if !entry.file_type()?.is_file() { continue; }
                     let name = entry.file_name();
                     let Some(name) = name.to_str() else { continue; };
+                    let name = name.strip_suffix(".zst").unwrap_or(name);
                     let Some(stem) = name.strip_suffix(".snapshot").or_else(|| name.strip_suffix(".deleted")).or_else(|| name.strip_suffix(".created")).or_else(|| name.strip_suffix(".label")).or_else(|| name.strip_suffix(".move")) else { continue; };
                     let timestamp = stem.split_once('-').map_or(stem, |(timestamp, _)| timestamp);
                     if let Ok(timestamp) = timestamp.parse::<u128>() {
@@ -244,18 +267,18 @@ impl LocalHistory {
     }
 
     pub fn record(&self, path: &Path, contents: &[u8], timestamp_nanos: u128) -> io::Result<()> {
-        self.record_state(path, Some(contents), timestamp_nanos, false)
+        self.record_state(path, Some(contents), timestamp_nanos, false, false)
     }
 
     pub fn record_deleted(&self, path: &Path, timestamp_nanos: u128) -> io::Result<()> {
-        self.record_state(path, None, timestamp_nanos, false)
+        self.record_state(path, None, timestamp_nanos, false, false)
     }
 
     pub fn record_created(&self, path: &Path, contents: &[u8], timestamp_nanos: u128) -> io::Result<()> {
-        self.record_state(path, Some(contents), timestamp_nanos, true)
+        self.record_state(path, Some(contents), timestamp_nanos, true, false)
     }
 
-    fn record_state(&self, path: &Path, contents: Option<&[u8]>, timestamp_nanos: u128, created: bool) -> io::Result<()> {
+    fn record_state(&self, path: &Path, contents: Option<&[u8]>, timestamp_nanos: u128, created: bool, force: bool) -> io::Result<()> {
         if !path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "history requires a normalized absolute path"));
         }
@@ -264,6 +287,7 @@ impl LocalHistory {
         }
         let source = path.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 path is unsupported"))?;
         let _lock = self.lock()?;
+        if !force && self.retention_days()? == Some(0) { return Ok(()); }
         let directory = self.directory_for(path);
         if contents.is_none() && !directory.exists() {
             return Ok(());
@@ -303,13 +327,100 @@ impl LocalHistory {
         let bytes = contents.unwrap_or_default();
         let digest = Sha256::digest(bytes);
         let extension = if created { "created" } else if contents.is_some() { "snapshot" } else { "deleted" };
-        let destination = directory.join(format!("{timestamp:039}-{digest:x}.{extension}"));
+        // Compress independent snapshots only when it reduces storage. The
+        // original checksum remains authoritative and old raw snapshots work.
+        let compressed = if bytes.len() >= 512 {
+            let compressed = zstd::bulk::compress(bytes, 1)?;
+            (compressed.len() + 8 < bytes.len()).then_some(compressed)
+        } else { None };
+        let suffix = if compressed.is_some() { ".zst" } else { "" };
+        let destination = directory.join(format!("{timestamp:039}-{digest:x}.{extension}{suffix}"));
         let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
-        temporary.write_all(bytes)?;
+        if let Some(compressed) = compressed {
+            temporary.write_all(&(bytes.len() as u64).to_le_bytes())?;
+            temporary.write_all(&compressed)?;
+        } else {
+            temporary.write_all(bytes)?;
+        }
         temporary.as_file().sync_all()?;
         temporary.persist_noclobber(&destination).map_err(|error| error.error)?;
         Self::sync_directory(&directory)?;
         Ok(())
+    }
+
+    /// None means unlimited retention; zero disables automatic capture
+    /// without destroying existing history. Explicit recovery backups remain
+    /// enabled even when automatic capture is disabled.
+    pub fn retention_days(&self) -> io::Result<Option<u32>> {
+        match fs::read_to_string(self.root.join(".retention")) {
+            Ok(value) if value.trim() == "unlimited" => Ok(None),
+            Ok(value) => value.trim().parse::<u32>().map(Some).map_err(io::Error::other),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn set_retention_days(&self, days: Option<u32>) -> io::Result<()> {
+        let _lock = self.lock()?;
+        let mut temporary = tempfile::NamedTempFile::new_in(&self.root)?;
+        let value = days.map_or_else(|| "unlimited".to_owned(), |days| days.to_string());
+        temporary.write_all(value.as_bytes())?;
+        temporary.as_file().sync_all()?;
+        temporary.persist(self.root.join(".retention")).map_err(|error| error.error)?;
+        Self::sync_directory(&self.root)
+    }
+
+    /// Keep the latest revision preceding the cutoff as a per-file anchor,
+    /// so all timestamps at and after the cutoff remain reconstructible.
+    pub fn prune_before(&self, cutoff: u128) -> io::Result<usize> {
+        let _lock = self.lock()?;
+        let mut removed = 0;
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() { continue; }
+            let source = match fs::read_to_string(entry.path().join("source-path")) {
+                Ok(source) => PathBuf::from(source),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if self.directory_for(&source) != entry.path() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "history source index mismatch"));
+            }
+            let revisions = self.revisions(&source)?;
+            let expired = revisions.iter().take_while(|revision| revision.timestamp_nanos < cutoff).count();
+            for revision in revisions.iter().take(expired.saturating_sub(1)) {
+                fs::remove_file(revision.path())?;
+                removed += 1;
+            }
+            if expired > 1 { Self::sync_directory(&entry.path())?; }
+        }
+        let directory = self.root.join(".labels");
+        match fs::read_dir(&directory) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    if !entry.file_type()?.is_file() { continue; }
+                    let name = entry.file_name();
+                    let timestamp = name.to_str().and_then(|name| name.strip_suffix(".label"))
+                        .and_then(|name| name.split_once('-')).and_then(|(timestamp, _)| timestamp.parse::<u128>().ok());
+                    if timestamp.is_some_and(|timestamp| timestamp < cutoff) {
+                        fs::remove_file(entry.path())?;
+                        removed += 1;
+                    }
+                }
+                Self::sync_directory(&directory)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error),
+        }
+        Ok(removed)
+    }
+
+    pub fn prune_expired(&self) -> io::Result<usize> {
+        let Some(days) = self.retention_days()?.filter(|days| *days > 0) else { return Ok(0); };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let cutoff = now.saturating_sub(u128::from(days) * 86_400_000_000_000);
+        self.prune_before(cutoff)
     }
 
     /// Persist a named marker in the same logical clock as file revisions.
@@ -385,6 +496,7 @@ impl LocalHistory {
             }
         }
         let _lock = self.lock()?;
+        if self.retention_days()? == Some(0) { return Ok(()); }
         let timestamp_nanos = self.reserve_timestamp(timestamp)?;
         let movement = HistoryMove { from: from.to_owned(), to: to.to_owned(), timestamp_nanos };
         let directory = self.root.join(".moves");
@@ -744,7 +856,14 @@ impl HistoryWriter {
             .name("local-history".into())
             .spawn(move || {
                 let mut failure = None;
+                let mut last_prune = None::<std::time::Instant>;
                 while let Ok(command) = receiver.recv() {
+                    if last_prune.is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(86_400)) {
+                        if let Err(error) = history.prune_expired() {
+                            log::error!("Local history retention failed: {error}");
+                        }
+                        last_prune = Some(std::time::Instant::now());
+                    }
                     match command {
                         HistoryCommand::Record(revision) => {
                             let contents = revision.snapshot.text_with_line_endings();
