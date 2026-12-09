@@ -2,11 +2,11 @@ name: Local History tests
 on:
   pull_request:
     paths:
-      - 'crates/project/src/local_history.rs'
-      - 'crates/project/src/buffer_store.rs'
-      - 'crates/language/src/buffer.rs'
-      - 'crates/editor/src/**'
-      - 'crates/project_panel/src/project_panel.rs'
+      - 'crates/project/**'
+      - 'crates/language/**'
+      - 'crates/editor/**'
+      - 'crates/project_panel/**'
+      - 'Cargo.lock'
       - '.github/workflows/local_history_tests.yml'
   workflow_dispatch:
 permissions:
@@ -35,5 +35,7 @@ jobs:
         run: cargo test --locked -p project --lib local_history
       - name: Test synchronous edit capture
         run: cargo test --locked -p language --lib test_revision_observer_captures_intermediate_edits
+      - name: Test native history diff rendering
+        run: cargo test --locked -p editor --lib test_local_history_diff_blocks_preserve_selectable_source_text
       - name: Compile editor and project tree integration
         run: cargo check --locked -p editor -p project_panel
