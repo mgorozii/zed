@@ -6,11 +6,11 @@ use crate::{
 };
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, Entity, Render, PromptLevel, TaskExt as _,
-    Window, WindowOptions, TitlebarOptions, PathPromptOptions, div, prelude::*,
+    Window, WindowOptions, TitlebarOptions, PathPromptOptions, div, uniform_list, prelude::*,
 };
 use language::{Buffer, Capability};
 use project::{Project, ProjectPath, local_history::{HistoryHunk, HistoryLabel, LocalHistory, TimelineEntry, history_hunks, history_patch, read_live_file, restore_fragment, save_history_patch, validate_recovery_target}};
-use std::{path::PathBuf, sync::Arc};
+use std::{ops::Range, path::PathBuf, sync::Arc};
 use ui::{Button, Label, prelude::*};
 
 pub fn open(scope: PathBuf, project: Entity<Project>, cx: &mut App) {
@@ -24,7 +24,7 @@ pub fn open_paths(paths: Vec<(PathBuf, bool)>, project: Entity<Project>, cx: &mu
     }
     let file_scope = paths.len() == 1 && paths[0].1;
     let scopes = paths.into_iter().map(|(path, _)| path).collect::<Vec<_>>();
-    let Some(scope) = scopes[0].ancestors().find(|ancestor| scopes.iter().all(|path| path.starts_with(ancestor))).map(|path| path.to_owned()) else {
+    let Some(scope) = scopes[0].ancestors().find(|ancestor| ancestor.is_absolute() && scopes.iter().all(|path| path.starts_with(ancestor))).map(|path| path.to_owned()) else {
         // Different Windows volumes have no common ancestor. Open one window
         // per selection rather than silently dropping any of them.
         for scope in scopes {
@@ -50,6 +50,9 @@ pub fn open_paths(paths: Vec<(PathBuf, bool)>, project: Entity<Project>, cx: &mu
     ).detach_and_log_err(cx);
 }
 
+#[derive(Clone, Copy)]
+enum TimelineRow { Revision(usize), Label(usize) }
+
 struct HistoryDiffHighlight;
 
 struct Preview {
@@ -57,6 +60,8 @@ struct Preview {
     target: PathBuf,
     historical: String,
     current: String,
+    historical_bytes: Option<Vec<u8>>,
+    comparison_bytes: Option<Vec<u8>>,
     disk: Option<Vec<u8>>,
     hunks: Vec<HistoryHunk>,
 }
@@ -87,6 +92,7 @@ struct HistoryView {
     entries: Vec<TimelineEntry>,
     selected: Option<usize>,
     labels: Vec<HistoryLabel>,
+    rows: Vec<TimelineRow>,
     selected_label: Option<u128>,
     compare_to: Option<TimelineEntry>,
     search_input: Entity<Editor>,
@@ -114,6 +120,7 @@ impl HistoryView {
             entries: Vec::new(),
             selected: None,
             labels: Vec::new(),
+            rows: Vec::new(),
             selected_label: None,
             compare_to: None,
             search_input: cx.new(|cx| {
@@ -268,6 +275,41 @@ impl HistoryView {
         }
     }
 
+    fn rebuild_rows(&mut self) {
+        let mut rows = self.entries.iter().enumerate().map(|(index, entry)| (entry.revision.timestamp_nanos, TimelineRow::Revision(index)))
+            .chain(self.labels.iter().enumerate().map(|(index, label)| (label.timestamp_nanos, TimelineRow::Label(index))))
+            .collect::<Vec<_>>();
+        rows.sort_unstable_by_key(|(timestamp, _)| std::cmp::Reverse(*timestamp));
+        self.rows = rows.into_iter().map(|(_, row)| row).collect();
+    }
+
+    fn render_timeline_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        self.rows[range].iter().map(|row| match *row {
+            TimelineRow::Label(index) => {
+                let label = &self.labels[index];
+                let timestamp = label.timestamp_nanos;
+                div().id(("history-label", index)).h(gpui::px(48.)).p_1().cursor_pointer().overflow_hidden()
+                    .when(self.selected_label == Some(timestamp), |this| this.bg(cx.theme().colors().element_selected))
+                    .child(v_flex().child(Label::new(format!("Label: {}", label.name))).child(Label::new(label.timestamp_label())))
+                    .on_click(cx.listener(move |this, _, window, cx| this.select_label(timestamp, window, cx)))
+                    .into_any_element()
+            }
+            TimelineRow::Revision(index) => {
+                let entry = &self.entries[index];
+                let name = entry.source.strip_prefix(&self.scope).ok()
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .unwrap_or(&entry.source);
+                div().id(("revision", index)).h(gpui::px(48.)).p_1().cursor_pointer().overflow_hidden()
+                    .when(self.selected == Some(index), |this| this.bg(cx.theme().colors().element_selected))
+                    .child(v_flex()
+                        .child(Label::new(entry.revision.timestamp_label()))
+                        .child(Label::new(format!("{}{}", name.display(), if entry.revision.is_deleted() { " (deleted)" } else if entry.revision.is_created() { " (created)" } else { "" }))))
+                    .on_click(cx.listener(move |this, _, window, cx| this.select(index, window, cx)))
+                    .into_any_element()
+            }
+        }).collect()
+    }
+
     fn selected_timestamp(&self) -> Option<u128> {
         self.selected_label.or_else(|| self.selected.and_then(|index| self.entries.get(index)).map(|entry| entry.revision.timestamp_nanos))
     }
@@ -348,6 +390,7 @@ impl HistoryView {
                         this.retention_input.update(cx, |editor, cx| editor.set_text(retention.map(|days| days.to_string()).unwrap_or_default(), window, cx));
                         this.entries = entries;
                         this.labels = labels;
+                        this.rebuild_rows();
                         this.selected = None;
                         this.selected_label = None;
                         this.compare_to = None;
@@ -381,30 +424,23 @@ impl HistoryView {
         let open_text = self.project.read(cx).find_worktree(&source, cx).and_then(|(worktree, path)| {
             let path = ProjectPath { worktree_id: worktree.read(cx).id(), path };
             self.project.read(cx).get_open_buffer(&path, cx)
-        }).map(|buffer| buffer.read(cx).text());
+        }).map(|buffer| buffer.read(cx).text_snapshot().text_with_line_endings().into_bytes());
         cx.spawn_in(window, async move |this, cx| {
             let result = cx.background_spawn(async move {
-                let historical = if entry.revision.is_deleted() {
-                    String::new()
-                } else {
-                    String::from_utf8(entry.revision.read()?)?
-                };
+                let historical_bytes = if entry.revision.is_deleted() { None } else { Some(entry.revision.read()?) };
                 let disk = read_live_file(&source)?;
-                let current = if let Some(other) = comparison {
-                    if other.revision.is_deleted() { String::new() } else { String::from_utf8(other.revision.read()?)? }
+                let comparison_bytes = if let Some(other) = comparison {
+                    if other.revision.is_deleted() { None } else { Some(other.revision.read()?) }
                 } else {
-                    match open_text {
-                        Some(text) => text,
-                        None => String::from_utf8(disk.clone().unwrap_or_default())?,
-                    }
+                    open_text.or_else(|| disk.clone())
                 };
-                let mut historical = historical;
-                let mut current = current;
+                let mut historical = String::from_utf8(historical_bytes.clone().unwrap_or_default())?;
+                let mut current = String::from_utf8(comparison_bytes.clone().unwrap_or_default())?;
                 text::LineEnding::normalize(&mut historical);
                 text::LineEnding::normalize(&mut current);
                 let hunks = history_hunks(&current, &historical);
                 let diff = language::unified_diff(&historical, &current);
-                Ok::<_, anyhow::Error>((Preview { entry, target: source, historical, current, disk, hunks }, diff))
+                Ok::<_, anyhow::Error>((Preview { entry, target: source, historical, current, historical_bytes, comparison_bytes, disk, hunks }, diff))
             }).await;
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
@@ -527,14 +563,8 @@ impl HistoryView {
         if self.busy { return; }
         let Some(preview) = &self.preview else { return };
         let source = preview.target.clone();
-        let old = if preview.entry.revision.is_deleted() { None } else { Some(preview.historical.as_bytes().to_vec()) };
-        let new = if let Some(comparison) = &self.compare_to {
-            if comparison.revision.is_deleted() { None } else { Some(preview.current.as_bytes().to_vec()) }
-        } else if preview.disk.is_none() && preview.current.is_empty() {
-            None
-        } else {
-            Some(preview.current.as_bytes().to_vec())
-        };
+        let old = preview.historical_bytes.clone();
+        let new = preview.comparison_bytes.clone();
         let root = self.project.read(cx).find_worktree(&source, cx).map(|(worktree, _)| worktree.read(cx).abs_path().to_path_buf());
         let Some(root) = root else { return };
         let Some(relative) = source.strip_prefix(&root).ok() else { return };
@@ -986,25 +1016,9 @@ impl Render for HistoryView {
             .child(h_flex().flex_1().min_h_0().overflow_hidden()
                 .child(v_flex().w(gpui::px(330.)).h_full().border_r_1().border_color(border)
                     .child(Label::new("Revision timeline"))
-                    .child(div().id("history-timeline").flex_1().min_h_0().overflow_y_scroll()
-                        .children(self.labels.iter().enumerate().map(|(index, label)| {
-                            let timestamp = label.timestamp_nanos;
-                            div().id(("history-label", index)).p_2().cursor_pointer()
-                                .when(self.selected_label == Some(timestamp), |this| this.bg(cx.theme().colors().element_selected))
-                                .child(v_flex().child(Label::new(format!("Label: {}", label.name))).child(Label::new(label.timestamp_label())))
-                                .on_click(cx.listener(move |this, _, window, cx| this.select_label(timestamp, window, cx)))
-                        }))
-                        .children(self.entries.iter().enumerate().map(|(index, entry)| {
-                            let name = entry.source.strip_prefix(&self.scope).ok()
-                                .filter(|path| !path.as_os_str().is_empty())
-                                .unwrap_or(&entry.source);
-                            div().id(("revision", index)).p_2().cursor_pointer()
-                                .when(selected == Some(index), |this| this.bg(cx.theme().colors().element_selected))
-                                .child(v_flex()
-                                    .child(Label::new(entry.revision.timestamp_label()))
-                                    .child(Label::new(format!("{}{}", name.display(), if entry.revision.is_deleted() { " (deleted)" } else if entry.revision.is_created() { " (created)" } else { "" }))))
-                                .on_click(cx.listener(move |this, _, window, cx| this.select(index, window, cx)))
-                        }))))
+                    .child(uniform_list("history-timeline", self.rows.len(), cx.processor(|this, range: Range<usize>, _, cx| {
+                        this.render_timeline_rows(range, cx)
+                    })).flex_1().min_h_0()))
                 .child(v_flex().flex_1().min_w_0().h_full()
                     .child(h_flex().p_2().gap_2()
                         .child(Button::new("comparison", if self.show_diff { "Side by side" } else { "Unified diff" }).on_click(cx.listener(|this, _, _, cx| {
