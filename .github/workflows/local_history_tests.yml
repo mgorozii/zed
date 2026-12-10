@@ -1,0 +1,41 @@
+name: Local History tests
+on:
+  pull_request:
+    paths:
+      - 'crates/project/**'
+      - 'crates/language/**'
+      - 'crates/editor/**'
+      - 'crates/project_panel/**'
+      - 'Cargo.lock'
+      - '.github/workflows/local_history_tests.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: local-history-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  local-history:
+    if: github.repository_owner == 'mgorozii'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      - name: Install system dependencies
+        run: script/linux
+      - name: Check Rust toolchain
+        run: rustc --version && cargo --version
+      - name: Test durable storage and recovery
+        run: cargo test --locked -p project --lib local_history
+      - name: Test synchronous edit capture
+        run: cargo test --locked -p language --lib test_revision_observer_captures_intermediate_edits
+      - name: Test native history diff rendering
+        run: cargo test --locked -p editor --lib test_local_history_diff_blocks_preserve_selectable_source_text
+      - name: Compile editor and project tree integration
+        run: cargo check --locked -p editor -p project_panel

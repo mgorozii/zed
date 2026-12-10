@@ -728,6 +728,10 @@ actions!(
         NextScreen,
         /// Goes to the next snippet tabstop if one exists.
         NextSnippetTabstop,
+        /// Reveals the current local file's saved revision snapshots in the file manager.
+        RevealLocalHistory,
+        /// Opens a window showing the current file's Local History.
+        ShowLocalHistory,
         /// Opens a view of all bookmarks in the project.
         ViewBookmarks,
         /// Opens the context menu at cursor position.

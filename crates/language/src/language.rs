@@ -92,6 +92,11 @@ use streaming_iterator::StreamingIterator as _;
 use syntax_map::{QueryCursorHandle, TextProvider, flatten_capture_regions};
 use task::RunnableTag;
 pub use task_context::{ContextLocation, ContextProvider};
+/// Create a standard unified patch, including missing final newline markers.
+pub fn local_history_patch(before: &str, after: &str) -> String {
+    diffy::create_patch(before, after).to_string()
+}
+
 pub use text_diff::{
     DiffOptions, apply_diff_patch, apply_reversed_diff_patch, char_diff, line_diff, text_diff,
     text_diff_with_options, unified_diff, unified_diff_with_context, unified_diff_with_offsets,

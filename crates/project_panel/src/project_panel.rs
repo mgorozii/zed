@@ -391,6 +391,8 @@ actions!(
         CollapseAllEntries,
         /// Expands all entries in the project tree.
         ExpandAllEntries,
+        /// Opens Local History for the selected file or directory.
+        ShowLocalHistory,
         /// Creates a new directory.
         NewDirectory,
         /// Creates a new file.
@@ -1215,6 +1217,7 @@ impl ProjectPanel {
                             })
                             .when(is_local, |menu| {
                                 menu.action("Open in Default App", Box::new(OpenWithSystem))
+                                    .action("Local History: Show History", Box::new(ShowLocalHistory))
                             })
                             .when(self.quick_look_entry(window, cx).is_some(), |menu| {
                                 menu.action("Quick Look", Box::new(QuickLook))
@@ -4130,6 +4133,23 @@ impl ProjectPanel {
             path: entry.path.clone(),
         };
         Some((project_path, entry_file_name(entry, worktree.root_name())))
+    }
+
+    fn show_local_history(
+        &mut self,
+        _: &ShowLocalHistory,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.project.read(cx);
+        let paths = self.effective_entries().iter().filter_map(|selected| {
+            let worktree = project.worktree_for_id(selected.worktree_id, cx)?;
+            let worktree = worktree.read(cx);
+            if !worktree.is_local() { return None; }
+            let entry = worktree.entry_for_id(selected.entry_id)?;
+            Some((worktree.absolutize(&entry.path), entry.is_file()))
+        }).collect::<Vec<_>>();
+        editor::local_history_view::open_paths(paths, self.project.clone(), cx);
     }
 
     fn reveal_in_finder(
@@ -7769,6 +7789,7 @@ impl Render for ProjectPanel {
                     project.is_local() || project.is_via_wsl_with_host_interop(cx),
                     |el| {
                         el.on_action(cx.listener(Self::reveal_in_finder))
+                            .on_action(cx.listener(Self::show_local_history))
                             .on_action(cx.listener(Self::open_system))
                             .on_action(cx.listener(Self::open_in_terminal))
                     },

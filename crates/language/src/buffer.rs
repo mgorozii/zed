@@ -99,11 +99,14 @@ impl Capability {
 
 pub type BufferRow = u32;
 
+type RevisionObserver = Box<dyn Fn(&Buffer, &App)>;
+
 /// An in-memory representation of a source code file, including its text,
 /// syntax trees, git status, and diagnostics.
 pub struct Buffer {
     text: TextBuffer,
     branch_state: Option<BufferBranchState>,
+    revision_observer: Option<RevisionObserver>,
     /// Filesystem state, `None` when there is no path.
     file: Option<Arc<dyn File>>,
     /// The mtime of the file when this buffer was last loaded from
@@ -1151,6 +1154,7 @@ impl Buffer {
             has_unsaved_edits: Cell::new((buffer.version(), false)),
             text: buffer,
             branch_state: None,
+            revision_observer: None,
             file,
             capability,
             syntax_map,
@@ -1442,6 +1446,24 @@ impl Buffer {
         self.text.snapshot().clone()
     }
 
+    /// Install an observer for exact text revisions, including the initial state.
+    /// Unlike event subscribers, it runs synchronously at the edit boundary.
+    /// Observers should only capture a cheap snapshot and defer I/O.
+    pub fn set_revision_observer(
+        &mut self,
+        observer: impl Fn(&Buffer, &App) + 'static,
+        cx: &App,
+    ) {
+        self.revision_observer = Some(Box::new(observer));
+        self.observe_revision(cx);
+    }
+
+    fn observe_revision(&self, cx: &App) {
+        if let Some(observer) = &self.revision_observer {
+            observer(self, cx);
+        }
+    }
+
     /// The file associated with the buffer, if any.
     pub fn file(&self) -> Option<&Arc<dyn File>> {
         self.file.as_ref()
@@ -1585,6 +1607,7 @@ impl Buffer {
         self.has_conflict = false;
         self.saved_mtime = mtime;
         self.was_changed();
+        self.observe_revision(cx);
         cx.emit(BufferEvent::Saved);
         cx.notify();
     }
@@ -1711,6 +1734,7 @@ impl Buffer {
         self.text.set_line_ending(line_ending);
         self.saved_mtime = mtime;
         self.was_changed();
+        self.observe_revision(cx);
         cx.emit(BufferEvent::Reloaded);
         cx.notify();
     }
@@ -1746,6 +1770,7 @@ impl Buffer {
             if was_dirty != self.is_dirty() {
                 cx.emit(BufferEvent::DirtyChanged);
             }
+            self.observe_revision(cx);
             cx.emit(BufferEvent::FileHandleChanged);
             cx.notify();
         }
@@ -3054,6 +3079,7 @@ impl Buffer {
 
         self.pending_autoindent.take();
         self.reparse(cx, true);
+        self.observe_revision(cx);
         cx.emit(BufferEvent::Edited { source });
         let is_dirty = self.is_dirty();
         if was_dirty != is_dirty {
@@ -6259,6 +6285,36 @@ mod tests {
     use futures::FutureExt as _;
     use gpui::{AppContext as _, TestAppContext};
     use settings::SettingsStore;
+
+    #[gpui::test]
+    fn test_revision_observer_captures_intermediate_edits(cx: &mut TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let revisions = Rc::new(RefCell::new(Vec::new()));
+        let observed = revisions.clone();
+        let buffer = cx.new(|cx| Buffer::local("a", cx));
+        buffer.update(cx, |buffer, cx| {
+            buffer.set_revision_observer(
+                move |buffer, _| observed.borrow_mut().push(buffer.text()),
+                cx,
+            );
+            buffer.edit([(1..1, "b")], None, cx);
+            buffer.finalize_last_transaction();
+            buffer.edit([(2..2, "c")], None, cx);
+            buffer.finalize_last_transaction();
+            assert!(buffer.undo(cx).is_some());
+            assert!(buffer.redo(cx).is_some());
+        });
+
+        assert_eq!(
+            &*revisions.borrow(),
+            &["a", "ab", "abc", "ab", "abc"],
+        );
+    }
 
     #[gpui::test]
     fn test_undo_during_async_autoindent(cx: &mut TestAppContext) {
