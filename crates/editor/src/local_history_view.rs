@@ -1076,7 +1076,7 @@ mod tests {
         let fs = project::FakeFs::new(cx.executor());
         let root = if cfg!(windows) { PathBuf::from("C:\\history-test") } else { PathBuf::from("/history-test") };
         fs.insert_tree(&root, serde_json::json!({ "file": "" })).await;
-        let project = Project::test(fs, [&root], cx).await;
+        let project = Project::test(fs, [root.as_path()], cx).await;
         let path = root.join("file");
         let view = cx.add_window(|window, cx| HistoryView::new(path.clone(), vec![path], true, project, window, cx));
         view.update(cx, |view, window, cx| {
