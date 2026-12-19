@@ -32,19 +32,19 @@
 - Restore from `origin/main`: `assets/keymaps/macos/vscode.json`, `assets/keymaps/linux/vscode.json`, `crates/editor/src/actions.rs`, `crates/editor/src/element.rs`, `crates/editor/src/input.rs`
 - Modify: `crates/zed/src/zed.rs` (the VS Code rows and tests leave in Task 2)
 
-- [ ] **Step 1: Restore the files**
+- [x] **Step 1: Restore the files**
 
   ```sh
   cd /Users/max/projects/zed-pr-check
   git checkout origin/main -- assets/keymaps/macos/vscode.json assets/keymaps/linux/vscode.json crates/editor/src/actions.rs crates/editor/src/element.rs crates/editor/src/input.rs
   ```
 
-- [ ] **Step 2: Verify**
+- [x] **Step 2: Verify**
 
   Run: `git diff origin/main --stat -- assets/keymaps/macos/vscode.json assets/keymaps/linux/vscode.json crates/editor/src`
   Expected: no output.
 
-- [ ] **Step 3: Commit after Task 2 replaces the VS Code test rows**
+- [x] **Step 3: Commit after Task 2 replaces the VS Code test rows**
 
   ```sh
   git commit -m "Drop the VS Code keymap parity work" -- assets/keymaps/macos/vscode.json assets/keymaps/linux/vscode.json crates/editor/src
@@ -58,7 +58,7 @@
 **Interfaces:**
 - Produces: `keymap_bindings_for(&mut App) -> Vec<String>`, `assert_keymap_rows(default_keymap, base_keymap, rows, cx)`, `test_jetbrains_keymap_matches_intellij_idea`, `test_jetbrains_keymap_has_no_dead_shift_bindings`.
 
-- [ ] **Step 1: Split the helper so that it can be called with an `App`**
+- [x] **Step 1: Split the helper so that it can be called with an `App`**
 
   Keep `base_keymap_bindings_for` as a wrapper and move its body into a new function:
 
@@ -109,7 +109,7 @@
       }
   ```
 
-- [ ] **Step 2: Replace `test_keymap_compatibility_daily_workflow` and `test_keymap_compatibility_comment_chords`**
+- [x] **Step 2: Replace `test_keymap_compatibility_daily_workflow` and `test_keymap_compatibility_comment_chords`**
 
   Delete both tests and add:
 
@@ -261,7 +261,7 @@
       }
   ```
 
-- [ ] **Step 3: Fill the tables**
+- [x] **Step 3: Fill the tables**
 
   Each row is `(keys, context constant, candidates in order)`. The candidates are the list the resolver returns after Task 3 and Task 4, copied from the failure output of the test, and each list is checked before it is committed: the first action is the one the design names for the key, and every later action is one the design keeps on purpose (a default of a Zed-specific surface, or an action that cannot run because the first one never propagates). A row with no candidates is `&[]`.
 
@@ -518,12 +518,12 @@
       - in PP
   ```
 
-- [ ] **Step 4: Run the tests against the unchanged keymaps**
+- [x] **Step 4: Run the tests against the unchanged keymaps**
 
   Run: `cargo test --locked -p gpui_platform -p zed --features gpui_platform/runtime_shaders --bin zed jetbrains`
   Expected: `test_jetbrains_keymap_matches_intellij_idea` and `test_jetbrains_keymap_has_no_dead_shift_bindings` fail; `test_jetbrains_shift_escape_closes_active_dock` passes.
 
-- [ ] **Step 5: Commit Tasks 1 and 2 together**
+- [x] **Step 5: Commit Tasks 1 and 2 together**
 
   ```sh
   git add assets/keymaps/macos/vscode.json assets/keymaps/linux/vscode.json crates/editor/src crates/zed/src/zed.rs
@@ -538,7 +538,7 @@
 **Interfaces:**
 - Consumes: the tables of the design, sections "Changes on macOS".
 
-- [ ] **Step 1: Write the sections in this order**
+- [x] **Step 1: Write the sections in this order**
 
   Order matters: the resolver prefers the binding that was added later when two rank equally, and a `null` hides everything of the same key that ranks below it. Every section sets `"use_key_equivalents": true`.
 
@@ -566,12 +566,12 @@
   22. No context: `unbind` for `f4`, `cmd-f2`, `cmd-shift-c`, `cmd-alt-y`, `f6`, `shift-f6`, `cmd-=`, `cmd-+`, `cmd--`.
   23. The agent panel, escape and call hierarchy sections (unchanged).
 
-- [ ] **Step 2: Run the tests**
+- [x] **Step 2: Run the tests**
 
   Run: the command of Task 2, Step 4.
   Expected: all three tests pass. Every mismatch is either a wrong expectation (fix the row) or a wrong keymap (fix the keymap and the record in Task 5).
 
-- [ ] **Step 3: Commit**
+- [x] **Step 3: Commit**
 
   ```sh
   git add assets/keymaps/macos/jetbrains.json crates/zed/src/zed.rs
@@ -583,7 +583,7 @@
 **Files:**
 - Modify: `assets/keymaps/linux/jetbrains.json` (the whole file)
 
-- [ ] **Step 1: Write the sections in this order**
+- [x] **Step 1: Write the sections in this order**
 
   1. No context: the existing rows plus `alt-f9` to `debugger::RunToCursor`.
   2. `Editor && !AgentPanel`: `null` for `ctrl-[`, `ctrl-]`, `ctrl-shift-[`, `ctrl-shift-]`, `ctrl-{`, `ctrl-}`, `ctrl-shift-\`, `ctrl-|`, `ctrl-shift-;`, `ctrl-shift-l`, `ctrl-shift-e`, `ctrl-alt-shift-left`, `ctrl-alt-shift-right`, `shift-alt-left`, `shift-alt-right`, `alt-shift-o`, `ctrl-h`, `ctrl-u`, `f12`.
@@ -600,11 +600,11 @@
   13. `GitPanel`: `alt-0` and `alt-9` to `workspace::CloseActiveDock`. Then the other panel lines, `Dock`, the agent panel, escape and call hierarchy sections.
   14. No context: `unbind` for `f4`, `ctrl-f2`, `ctrl-~`, `ctrl-q`, `ctrl-o`, `ctrl-shift-i`, `ctrl-shift-c`, `ctrl-shift-alt-c`, `alt-shift-i`, `ctrl-alt-shift-p`, `ctrl-alt-shift-s`, `ctrl-=`, `ctrl-+`, `ctrl-shift-=`, `ctrl--`, `ctrl-shift--`.
 
-- [ ] **Step 2: Run the tests**
+- [x] **Step 2: Run the tests**
 
   Expected: all tests pass, with the Linux and Windows rows split as the resolver reports.
 
-- [ ] **Step 3: Commit**
+- [x] **Step 3: Commit**
 
   ```sh
   git add assets/keymaps/linux/jetbrains.json crates/zed/src/zed.rs
@@ -619,21 +619,21 @@
 - Modify: `docs/superpowers/specs/2026-12-19-jetbrains-keymap-parity-design.md` (the row tables move to the record)
 - Modify: `docs/src/key-bindings.md:362`, `docs/src/migrate/intellij.md:46,106-107`, `docs/src/migrate/webstorm.md:46,106-107`, `docs/src/migrate/pycharm.md:46,106-107`, `docs/src/migrate/rustrover.md:46,118-119`
 
-- [ ] **Step 1: Write the record**
+- [x] **Step 1: Write the record**
 
   `docs/keymap-compatibility/README.md` holds: the sources and how the IDEA keymaps were derived; the rules; the three macOS tables, the Linux and Windows lists, the kept list and the backlog of the design; and the verification commands.
 
-- [ ] **Step 2: Replace the tables in the design with a link to the record**
+- [x] **Step 2: Replace the tables in the design with a link to the record**
 
   In the design, the sections "Changes on macOS" and "Linux and Windows" become one paragraph that links to `../../keymap-compatibility/README.md`.
 
-- [ ] **Step 3: Delete the inventory**
+- [x] **Step 3: Delete the inventory**
 
   ```sh
   git rm -q docs/keymap-compatibility/generate_inventory.py docs/keymap-compatibility/bindings.tsv
   ```
 
-- [ ] **Step 4: Update the subword sentences**
+- [x] **Step 4: Update the subword sentences**
 
   `docs/src/key-bindings.md`, the paragraph after "Subword Navigation":
 
@@ -656,12 +656,12 @@
 
   In `webstorm.md` and `pycharm.md` the two rows use `{#kb:jetbrains editor::MoveToPreviousSubwordStart}` macros; the macOS keymap no longer binds those actions, so the rows take the plain keys above.
 
-- [ ] **Step 5: Verify no stale reference remains**
+- [x] **Step 5: Verify no stale reference remains**
 
   Run: `rg -n 'bindings.tsv|generate_inventory|vscode.json' docs/ crates/ assets/`
   Expected: only references that belong to the VS Code keymap itself.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
   ```sh
   git add -A docs
@@ -670,22 +670,22 @@
 
 ### Task 6: Gates and pull request
 
-- [ ] **Step 1: Format**
+- [x] **Step 1: Format**
 
   Run: `cargo fmt --all -- --check`
   Expected: no output.
 
-- [ ] **Step 2: Lint**
+- [x] **Step 2: Lint**
 
   Run: `./script/clippy -p gpui_platform -p zed --features gpui_platform/runtime_shaders`
   Expected: no warnings in `zed`.
 
-- [ ] **Step 3: Tests**
+- [x] **Step 3: Tests**
 
   Run: the command of Task 2, Step 4, then `cargo test --locked -p gpui_platform -p zed --features gpui_platform/runtime_shaders --bin zed keymap`.
   Expected: all pass.
 
-- [ ] **Step 4: Push and update the pull request**
+- [x] **Step 4: Push and update the pull request**
 
   ```sh
   GIT_SSH_COMMAND='ssh -o BatchMode=yes' git push --force-with-lease git@github.com:mgorozii/zed.git feature/keymap-compatibility-audit

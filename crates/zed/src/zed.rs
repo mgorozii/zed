@@ -7414,8 +7414,8 @@ mod tests {
                 "assistant",
                 "assistant2",
                 "auto_update",
-                "branch_picker",
                 "bedrock",
+                "branch_picker",
                 "branches",
                 "buffer_search",
                 "call_hierarchy",
@@ -7451,8 +7451,8 @@ mod tests {
                 "keymap_editor",
                 "keystroke_input",
                 "language_selector",
-                "welcome",
                 "line_ending_selector",
+                "local_history",
                 "lsp_command_selector",
                 "lsp_tool",
                 "markdown",
@@ -7493,6 +7493,7 @@ mod tests {
                 "toolchain",
                 "variable_list",
                 "vim",
+                "welcome",
                 "which_key",
                 "window",
                 "workspace",
@@ -7501,7 +7502,7 @@ mod tests {
                 "zed_actions",
                 "zed_predict_onboarding",
                 "zeta",
-            ];
+];
             assert_eq!(
                 all_namespaces,
                 expected_namespaces
