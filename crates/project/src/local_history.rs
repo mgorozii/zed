@@ -1335,11 +1335,11 @@ impl HistoryCommand {
     }
 
     fn waits_for_baseline(&self) -> bool {
-        #[cfg(any(test, feature = "test-support"))]
-        if matches!(self, Self::Drain(_)) {
-            return true;
+        match self {
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Drain(_) => true,
+            _ => false,
         }
-        false
     }
 }
 
@@ -2306,7 +2306,10 @@ mod tests {
         assert!(revisions[0].is_created());
         assert_eq!(revisions[0].read().unwrap(), b"");
         assert_eq!(
-            history.recovery_plan(&[path.clone()], 2).unwrap().remove,
+            history
+                .recovery_plan(std::slice::from_ref(&path), 2)
+                .unwrap()
+                .remove,
             vec![path.clone()]
         );
         assert!(history.recovery_plan(&[path], 3).unwrap().remove.is_empty());
