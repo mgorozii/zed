@@ -141,6 +141,8 @@ struct HistoryView {
     current_blocks: Vec<CustomBlockId>,
     show_diff: bool,
     status: String,
+    /// A message that waits for the next load to finish before it is shown.
+    notice: Option<String>,
     busy: bool,
 }
 
@@ -210,6 +212,7 @@ impl HistoryView {
             current_blocks: Vec::new(),
             show_diff: false,
             status: String::new(),
+            notice: None,
             busy: false,
         };
         cx.subscribe_in(
@@ -624,6 +627,8 @@ impl HistoryView {
                         this.status = format!("{} recorded revisions", this.entries.len());
                         if !this.entries.is_empty() {
                             this.select(0, window, cx);
+                        } else if let Some(notice) = this.notice.take() {
+                            this.status = notice;
                         }
                     }
                     Err(error) => this.status = format!("History could not be loaded: {error}"),
@@ -654,6 +659,15 @@ impl HistoryView {
         } else {
             entry.source.clone()
         };
+        // A deletion has no contents of its own: offer the last recorded state before it.
+        let before_deletion = if entry.revision.is_deleted() {
+            self.entries[index + 1..]
+                .iter()
+                .find(|older| older.source == entry.source && !older.revision.is_deleted())
+                .map(|older| older.revision.clone())
+        } else {
+            None
+        };
         let comparison = self
             .compare_to
             .clone()
@@ -681,38 +695,93 @@ impl HistoryView {
                     .into_bytes()
             });
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx.background_spawn(async move {
-                let historical_bytes = if entry.revision.is_deleted() { None } else { Some(entry.revision.read()?) };
-                let disk = read_live_file(&source)?;
-                let comparison_bytes = if let Some(other) = comparison {
-                    if other.revision.is_deleted() { None } else { Some(other.revision.read()?) }
-                } else {
-                    open_text.or_else(|| disk.clone())
-                };
-                let mut historical = String::from_utf8(historical_bytes.clone().unwrap_or_default())?;
-                let mut current = String::from_utf8(comparison_bytes.clone().unwrap_or_default())?;
-                text::LineEnding::normalize(&mut historical);
-                text::LineEnding::normalize(&mut current);
-                let hunks = history_hunks(&current, &historical);
-                let diff = language::unified_diff(&historical, &current);
-                Ok::<_, anyhow::Error>((Preview { entry, target: source, historical, current, historical_bytes, comparison_bytes, disk, hunks }, diff))
-            }).await;
+            let result = cx
+                .background_spawn(async move {
+                    let contents = before_deletion.as_ref().unwrap_or(&entry.revision);
+                    let historical_bytes = if contents.is_deleted() {
+                        None
+                    } else {
+                        Some(contents.read()?)
+                    };
+                    let disk = read_live_file(&source)?;
+                    let comparison_bytes = if let Some(other) = comparison {
+                        if other.revision.is_deleted() {
+                            None
+                        } else {
+                            Some(other.revision.read()?)
+                        }
+                    } else {
+                        open_text.or_else(|| disk.clone())
+                    };
+                    let mut historical =
+                        String::from_utf8(historical_bytes.clone().unwrap_or_default())?;
+                    let mut current =
+                        String::from_utf8(comparison_bytes.clone().unwrap_or_default())?;
+                    text::LineEnding::normalize(&mut historical);
+                    text::LineEnding::normalize(&mut current);
+                    let hunks = history_hunks(&current, &historical);
+                    let diff = language::unified_diff(&historical, &current);
+                    let preview = Preview {
+                        entry,
+                        target: source,
+                        historical,
+                        current,
+                        historical_bytes,
+                        comparison_bytes,
+                        disk,
+                        hunks,
+                    };
+                    Ok::<_, anyhow::Error>((preview, diff))
+                })
+                .await;
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
                     Ok((preview, diff)) => {
-                        Self::set_preview_text(&this.old_editor, preview.historical.clone(), window, cx);
-                        Self::set_preview_text(&this.current_editor, preview.current.clone(), window, cx);
+                        Self::set_preview_text(
+                            &this.old_editor,
+                            preview.historical.clone(),
+                            window,
+                            cx,
+                        );
+                        Self::set_preview_text(
+                            &this.current_editor,
+                            preview.current.clone(),
+                            window,
+                            cx,
+                        );
                         Self::set_preview_text(&this.diff_editor, diff, window, cx);
-                        this.show_hunks(&preview.historical, &preview.current, &preview.hunks, this.compare_to.is_none() && !preview.entry.revision.is_deleted(), window, cx);
-                        this.status = format!("{} changes · {}", preview.hunks.len(), preview.entry.source.display());
+                        let allow_restore =
+                            this.compare_to.is_none() && preview.historical_bytes.is_some();
+                        this.show_hunks(
+                            &preview.historical,
+                            &preview.current,
+                            &preview.hunks,
+                            allow_restore,
+                            window,
+                            cx,
+                        );
+                        this.status = this.notice.take().unwrap_or_else(|| {
+                            format!(
+                                "{} changes · {}",
+                                preview.hunks.len(),
+                                preview.entry.source.display()
+                            )
+                        });
                         this.preview = Some(preview);
                     }
-                    Err(error) => this.status = format!("Text preview unavailable: {error}. You can still export the point in time."),
+                    Err(error) => {
+                        this.status = format!(
+                            "Text preview unavailable: {error}. \
+                             You can still export the point in time."
+                        );
+                    }
                 }
                 cx.notify();
-            }).ok();
-        }).detach();
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1213,11 +1282,32 @@ impl HistoryView {
         if self.busy {
             return;
         }
-        let Some(preview) = &self.preview else { return };
-        if preview.entry.revision.is_deleted() || self.compare_to.is_some() {
+        let Some(preview) = &self.preview else {
+            return;
+        };
+        if preview.historical_bytes.is_none() || self.compare_to.is_some() {
             return;
         }
         let source = preview.target.clone();
+        let restored_name = source.file_name().map_or_else(
+            || source.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let restored_time = preview.entry.revision.timestamp_label();
+        let deleted = preview.entry.revision.is_deleted();
+        let (title, detail) = if deleted {
+            (
+                format!("Restore deleted {restored_name}?"),
+                "The file is written to disk with the contents recorded before it was deleted."
+                    .to_owned(),
+            )
+        } else {
+            (
+                format!("Restore {restored_name} to {restored_time}?"),
+                "The current contents are saved as a revision first. Then the file is written to disk."
+                    .to_owned(),
+            )
+        };
         let expected = preview.current.clone();
         let expected_disk = preview.disk.clone();
         let replacement = if let Some(index) = fragment {
@@ -1260,20 +1350,25 @@ impl HistoryView {
             path,
         };
         let project = self.project.clone();
-        let confirmation = window.prompt(
-            PromptLevel::Info,
-            &format!("Restore historical changes to {}?", source.display()),
-            Some("The live file and unsaved editor contents will be checkpointed before saving the restored version."),
-            &["Restore", "Cancel"],
-            cx,
-        );
+        // A fragment replaces only the previewed lines, so it needs no confirmation.
+        let confirmation = fragment.is_none().then(|| {
+            window.prompt(
+                PromptLevel::Info,
+                &title,
+                Some(&detail),
+                &["Restore", "Cancel"],
+                cx,
+            )
+        });
         self.busy = true;
         self.status = "Checkpointing current file before recovery…".into();
         let history = self.history.clone();
         let writer = self.writer.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
-                if confirmation.await != Ok(0) {
+                if let Some(confirmation) = confirmation
+                    && confirmation.await != Ok(0)
+                {
                     return Ok::<_, anyhow::Error>(false);
                 }
                 cx.background_spawn({
@@ -1310,10 +1405,19 @@ impl HistoryView {
                     if disk != expected_disk {
                         return Err(std::io::Error::other("File changed on disk since preview"));
                     }
-                    if let Some(bytes) = &disk {
-                        history.checkpoint(&source, bytes)?;
+                    match &disk {
+                        Some(bytes) => {
+                            history.checkpoint(&source, bytes)?;
+                            history.checkpoint(&source, current_bytes.as_bytes())?;
+                        }
+                        None => {
+                            // A missing file has no contents: record its absence instead.
+                            if !current_bytes.is_empty() {
+                                history.checkpoint(&source, current_bytes.as_bytes())?;
+                            }
+                            history.checkpoint_absent(&source)?;
+                        }
                     }
-                    history.checkpoint(&source, current_bytes.as_bytes())?;
                     if read_live_file(&source)? != disk {
                         return Err(std::io::Error::other(
                             "File changed on disk during checkpoint",
@@ -1350,8 +1454,14 @@ impl HistoryView {
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
-                    Ok(true) => this.refresh(window, cx),
-                    Ok(false) => this.status = "Recovery canceled".into(),
+                    Ok(true) => {
+                        this.notice = Some(format!(
+                            "Restored {restored_name} to {restored_time}; \
+                             the previous contents are saved as a revision"
+                        ));
+                        this.refresh(window, cx);
+                    }
+                    Ok(false) => this.status = "Restore canceled".into(),
                     Err(error) => this.status = format!("Recovery did not complete: {error}"),
                 }
                 cx.notify();
@@ -1398,7 +1508,7 @@ impl Render for HistoryView {
             && self
                 .preview
                 .as_ref()
-                .is_some_and(|p| !p.entry.revision.is_deleted());
+                .is_some_and(|preview| preview.historical_bytes.is_some());
         let has_timestamp = self.selected_timestamp().is_some();
         let background = cx.theme().colors().background;
         let border = cx.theme().colors().border;
@@ -1534,5 +1644,201 @@ mod tests {
             assert!(view.current_blocks.is_empty());
         })
         .unwrap();
+    }
+
+    use gpui::{TestAppContext, VisualTestContext};
+    use project::{Project, local_history::HistoryWriter};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    struct Harness {
+        _directory: tempfile::TempDir,
+        history: LocalHistory,
+        writer: HistoryWriter,
+        project: Entity<Project>,
+        path: PathBuf,
+    }
+
+    fn now_nanos() -> u128 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    }
+
+    fn recorded(history: &LocalHistory, path: &std::path::Path) -> Vec<String> {
+        history
+            .revisions(path)
+            .unwrap()
+            .iter()
+            .filter(|revision| !revision.is_deleted())
+            .map(|revision| String::from_utf8(revision.read().unwrap()).unwrap())
+            .collect()
+    }
+
+    async fn harness(cx: &mut TestAppContext) -> Harness {
+        init_test(cx, |_| {});
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "current\n").unwrap();
+        let (project, history, writer) =
+            Project::test_with_local_history(&root, directory.path().join("history"), cx).await;
+        writer.flush_all().await.unwrap();
+        Harness {
+            _directory: directory,
+            history,
+            writer,
+            project,
+            path,
+        }
+    }
+
+    fn open_view<'a>(
+        harness: &Harness,
+        scope: PathBuf,
+        file_scope: bool,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<HistoryView>, &'a mut VisualTestContext) {
+        let history = harness.history.clone();
+        let writer = harness.writer.clone();
+        let project = harness.project.clone();
+        let scopes = vec![scope.clone()];
+        cx.add_window_view(move |window, cx| {
+            let mut view = HistoryView::new(
+                scope.clone(),
+                scopes,
+                file_scope,
+                history,
+                Some(writer),
+                project,
+                window,
+                cx,
+            );
+            view.refresh(window, cx);
+            view
+        })
+    }
+
+    /// Runs queued work, then waits for real file I/O on other threads until the window is idle.
+    async fn settle(view: &Entity<HistoryView>, cx: &mut VisualTestContext) {
+        for _ in 0..200 {
+            cx.executor().run_until_parked();
+            if !cx.update(|_, cx| view.read(cx).busy) {
+                return;
+            }
+            cx.executor().timer(Duration::from_millis(5)).await;
+        }
+        panic!("Local History window stayed busy");
+    }
+
+    fn in_view<T>(
+        view: &Entity<HistoryView>,
+        cx: &mut VisualTestContext,
+        update: impl FnOnce(&mut HistoryView, &mut Window, &mut Context<HistoryView>) -> T,
+    ) -> T {
+        cx.update(|window, cx| view.update(cx, |view, cx| update(view, window, cx)))
+    }
+
+    fn read_view<T>(
+        view: &Entity<HistoryView>,
+        cx: &mut VisualTestContext,
+        read: impl FnOnce(&HistoryView) -> T,
+    ) -> T {
+        cx.update(|_, cx| read(view.read(cx)))
+    }
+
+    #[gpui::test]
+    async fn test_local_history_restore_saves_the_file_and_the_previous_contents(
+        cx: &mut TestAppContext,
+    ) {
+        let harness = harness(cx).await;
+        harness
+            .history
+            .record(&harness.path, b"before\n", now_nanos())
+            .unwrap();
+        let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        settle(&view, cx).await;
+        in_view(&view, cx, |view, window, cx| view.select(0, window, cx));
+        settle(&view, cx).await;
+        let restored_time_label = read_view(&view, cx, |view| {
+            view.preview
+                .as_ref()
+                .unwrap()
+                .entry
+                .revision
+                .timestamp_label()
+        });
+        in_view(&view, cx, |view, window, cx| view.restore(None, window, cx));
+        cx.executor().run_until_parked();
+        assert_eq!(
+            cx.pending_prompt().map(|(title, _)| title),
+            Some(format!("Restore main.rs to {restored_time_label}?"))
+        );
+        cx.simulate_prompt_answer("Restore");
+        settle(&view, cx).await;
+        harness.writer.flush_all().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&harness.path).unwrap(), "before\n");
+        let recorded = recorded(&harness.history, &harness.path);
+        assert_eq!(recorded.last().unwrap(), "before\n");
+        assert!(recorded.contains(&"current\n".to_owned()));
+        assert!(read_view(&view, cx, |view| view
+            .status
+            .starts_with("Restored main.rs")));
+    }
+
+    #[gpui::test]
+    async fn test_local_history_restores_a_deleted_file(cx: &mut TestAppContext) {
+        let harness = harness(cx).await;
+        let base = now_nanos();
+        harness
+            .history
+            .record(&harness.path, b"last saved\n", base - 30)
+            .unwrap();
+        harness
+            .history
+            .record_deleted(&harness.path, base - 20)
+            .unwrap();
+        std::fs::remove_file(&harness.path).unwrap();
+        let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        settle(&view, cx).await;
+        assert_eq!(read_view(&view, cx, |view| view.selected), Some(0));
+        in_view(&view, cx, |view, window, cx| view.restore(None, window, cx));
+        cx.executor().run_until_parked();
+        assert!(
+            matches!(cx.pending_prompt(), Some((title, _)) if title == "Restore deleted main.rs?")
+        );
+        cx.simulate_prompt_answer("Restore");
+        settle(&view, cx).await;
+        harness.writer.flush_all().await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&harness.path).unwrap(),
+            "last saved\n"
+        );
+        let recorded = recorded(&harness.history, &harness.path);
+        assert_eq!(recorded.last().unwrap(), "last saved\n");
+        assert!(!recorded.contains(&String::new()));
+    }
+
+    #[gpui::test]
+    async fn test_local_history_fragment_restore_asks_nothing(cx: &mut TestAppContext) {
+        let harness = harness(cx).await;
+        harness
+            .history
+            .record(&harness.path, b"keep\nbefore\n", now_nanos() - 10)
+            .unwrap();
+        let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        settle(&view, cx).await;
+        in_view(&view, cx, |view, window, cx| {
+            view.restore(Some(0), window, cx)
+        });
+        cx.executor().run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        settle(&view, cx).await;
+        harness.writer.flush_all().await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&harness.path).unwrap(),
+            "keep\nbefore\n"
+        );
     }
 }

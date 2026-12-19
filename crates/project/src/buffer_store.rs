@@ -1001,11 +1001,12 @@ impl BufferStore {
             let Some(file) = buffer.file() else {
                 return;
             };
+            let disk_state = file.disk_state();
             if file.is_private()
-                || matches!(
-                    file.disk_state(),
-                    DiskState::Deleted | DiskState::Historic { .. }
-                )
+                || matches!(disk_state, DiskState::Deleted | DiskState::Historic { .. })
+                // A new file that is still empty has nothing to recover.
+                || (disk_state == DiskState::New && buffer.text_snapshot().is_empty())
+            // A new file that is still empty has nothing to recover.
             {
                 return;
             }

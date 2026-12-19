@@ -1650,15 +1650,15 @@ Selecting a `(deleted)` revision shows the last contents before the deletion and
 **Interfaces:**
 - Produces: `Preview::historical_bytes: Option<Vec<u8>>` is the single source of "this selection can be restored"; field `notice: Option<String>` on `HistoryView` (a message shown once the next load finishes).
 
-- [ ] **Step 1: Add the test harness to `mod tests`**
+- [x] **Step 1: Add the test harness to `mod tests`**
 
 ```rust
     use gpui::{TestAppContext, VisualTestContext};
     use project::{Project, local_history::HistoryWriter};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     struct Harness {
-        directory: tempfile::TempDir,
+        _directory: tempfile::TempDir,
         history: LocalHistory,
         writer: HistoryWriter,
         project: Entity<Project>,
@@ -1672,7 +1672,7 @@ Selecting a `(deleted)` revision shows the last contents before the deletion and
             .as_nanos()
     }
 
-    fn recorded(history: &LocalHistory, path: &Path) -> Vec<String> {
+    fn recorded(history: &LocalHistory, path: &std::path::Path) -> Vec<String> {
         history
             .revisions(path)
             .unwrap()
@@ -1689,14 +1689,11 @@ Selecting a `(deleted)` revision shows the last contents before the deletion and
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("main.rs");
         std::fs::write(&path, "current\n").unwrap();
-        let (project, history, writer) = Project::test_with_local_history(
-            &root,
-            directory.path().join("history"),
-            cx,
-        )
-        .await;
+        let (project, history, writer) =
+            Project::test_with_local_history(&root, directory.path().join("history"), cx).await;
+        writer.flush_all().await.unwrap();
         Harness {
-            directory,
+            _directory: directory,
             history,
             writer,
             project,
@@ -1704,12 +1701,12 @@ Selecting a `(deleted)` revision shows the last contents before the deletion and
         }
     }
 
-    fn open_view(
+    fn open_view<'a>(
         harness: &Harness,
         scope: PathBuf,
         file_scope: bool,
-        cx: &mut TestAppContext,
-    ) -> (Entity<HistoryView>, &mut VisualTestContext) {
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<HistoryView>, &'a mut VisualTestContext) {
         let history = harness.history.clone();
         let writer = harness.writer.clone();
         let project = harness.project.clone();
@@ -1729,9 +1726,37 @@ Selecting a `(deleted)` revision shows the last contents before the deletion and
             view
         })
     }
+
+    /// Runs queued work, then waits for real file I/O on other threads until the window is idle.
+    async fn settle(view: &Entity<HistoryView>, cx: &mut VisualTestContext) {
+        for _ in 0..200 {
+            cx.executor().run_until_parked();
+            if !cx.update(|_, cx| view.read(cx).busy) {
+                return;
+            }
+            cx.executor().timer(Duration::from_millis(5)).await;
+        }
+        panic!("Local History window stayed busy");
+    }
+
+    fn in_view<T>(
+        view: &Entity<HistoryView>,
+        cx: &mut VisualTestContext,
+        update: impl FnOnce(&mut HistoryView, &mut Window, &mut Context<HistoryView>) -> T,
+    ) -> T {
+        cx.update(|window, cx| view.update(cx, |view, cx| update(view, window, cx)))
+    }
+
+    fn read_view<T>(
+        view: &Entity<HistoryView>,
+        cx: &mut VisualTestContext,
+        read: impl FnOnce(&HistoryView) -> T,
+    ) -> T {
+        cx.update(|_, cx| read(view.read(cx)))
+    }
 ```
 
-- [ ] **Step 2: Write the failing tests**
+- [x] **Step 2: Write the failing tests**
 
 ```rust
     #[gpui::test]
@@ -1741,23 +1766,36 @@ Selecting a `(deleted)` revision shows the last contents before the deletion and
         let harness = harness(cx).await;
         harness
             .history
-            .record(&harness.path, b"before\n", now_nanos() - 10)
+            .record(&harness.path, b"before\n", now_nanos())
             .unwrap();
         let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        settle(&view, cx).await;
+        in_view(&view, cx, |view, window, cx| view.select(0, window, cx));
+        settle(&view, cx).await;
+        let restored_time_label = read_view(&view, cx, |view| {
+            view.preview
+                .as_ref()
+                .unwrap()
+                .entry
+                .revision
+                .timestamp_label()
+        });
+        in_view(&view, cx, |view, window, cx| view.restore(None, window, cx));
         cx.executor().run_until_parked();
-        view.update(cx, |view, window, cx| view.select(1, window, cx));
-        cx.executor().run_until_parked();
-        view.update(cx, |view, window, cx| view.restore(None, window, cx));
-        cx.executor().run_until_parked();
-        assert!(cx.has_pending_prompt());
+        assert_eq!(
+            cx.pending_prompt().map(|(title, _)| title),
+            Some(format!("Restore main.rs to {restored_time_label}?"))
+        );
         cx.simulate_prompt_answer("Restore");
-        cx.executor().run_until_parked();
+        settle(&view, cx).await;
         harness.writer.flush_all().await.unwrap();
         assert_eq!(std::fs::read_to_string(&harness.path).unwrap(), "before\n");
         let recorded = recorded(&harness.history, &harness.path);
         assert_eq!(recorded.last().unwrap(), "before\n");
         assert!(recorded.contains(&"current\n".to_owned()));
-        assert!(view.read(cx).status.starts_with("Restored main.rs"));
+        assert!(read_view(&view, cx, |view| view
+            .status
+            .starts_with("Restored main.rs")));
     }
 
     #[gpui::test]
@@ -1774,15 +1812,20 @@ Selecting a `(deleted)` revision shows the last contents before the deletion and
             .unwrap();
         std::fs::remove_file(&harness.path).unwrap();
         let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        settle(&view, cx).await;
+        assert_eq!(read_view(&view, cx, |view| view.selected), Some(0));
+        in_view(&view, cx, |view, window, cx| view.restore(None, window, cx));
         cx.executor().run_until_parked();
-        assert_eq!(view.read(cx).selected, Some(0));
-        view.update(cx, |view, window, cx| view.restore(None, window, cx));
-        cx.executor().run_until_parked();
-        assert!(cx.has_pending_prompt());
+        assert!(
+            matches!(cx.pending_prompt(), Some((title, _)) if title == "Restore deleted main.rs?")
+        );
         cx.simulate_prompt_answer("Restore");
-        cx.executor().run_until_parked();
+        settle(&view, cx).await;
         harness.writer.flush_all().await.unwrap();
-        assert_eq!(std::fs::read_to_string(&harness.path).unwrap(), "last saved\n");
+        assert_eq!(
+            std::fs::read_to_string(&harness.path).unwrap(),
+            "last saved\n"
+        );
         let recorded = recorded(&harness.history, &harness.path);
         assert_eq!(recorded.last().unwrap(), "last saved\n");
         assert!(!recorded.contains(&String::new()));
@@ -1796,23 +1839,34 @@ Selecting a `(deleted)` revision shows the last contents before the deletion and
             .record(&harness.path, b"keep\nbefore\n", now_nanos() - 10)
             .unwrap();
         let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
-        cx.executor().run_until_parked();
-        view.update(cx, |view, window, cx| view.select(1, window, cx));
-        cx.executor().run_until_parked();
-        view.update(cx, |view, window, cx| view.restore(Some(0), window, cx));
+        settle(&view, cx).await;
+        in_view(&view, cx, |view, window, cx| {
+            view.restore(Some(0), window, cx)
+        });
         cx.executor().run_until_parked();
         assert!(!cx.has_pending_prompt());
+        settle(&view, cx).await;
         harness.writer.flush_all().await.unwrap();
-        assert_eq!(std::fs::read_to_string(&harness.path).unwrap(), "keep\nbefore\n");
+        assert_eq!(
+            std::fs::read_to_string(&harness.path).unwrap(),
+            "keep\nbefore\n"
+        );
     }
 ```
 
-- [ ] **Step 3: Run the tests to verify they fail**
+- [x] **Step 3: Run the tests to verify they fail**
 
 Run: `VIEW-TESTS`
-Expected: the first test fails (the status does not start with "Restored"); the deleted-file test fails at `assert!(cx.has_pending_prompt())` because `restore` returns early for a deletion; the fragment test fails at `assert!(!cx.has_pending_prompt())` because a prompt is open.
+Expected: the deleted-file test fails at `assert!(cx.has_pending_prompt())` because `restore` returns early for a deletion; the fragment test fails at `assert!(!cx.has_pending_prompt())` because a prompt is open; the first test fails at the file contents assertion because of the same guard.
 
-- [ ] **Step 4: Preview the contents before a deletion**
+Facts the tests rely on:
+
+- A timeline lists the newest revision first, and revision timestamps only move forward (`reserve_timestamp` never goes back). A revision a test records after the harness ran is the newest one, whatever timestamp it asks for.
+- `harness` flushes the writer before it returns, so the file on disk is recorded before a test adds its own revision.
+- Opening a missing file gives a buffer whose file is `DiskState::New` and later `DiskState::Deleted`, never an error.
+- Restoring runs inside the view's own task, and file I/O happens on real threads. `run_until_parked` does not wait for it, so the tests call `settle`, which waits until the window is idle.
+
+- [x] **Step 4: Preview the contents before a deletion**
 
 In `select`, after `let source = if self.file_scope { self.scope.clone() } else { entry.source.clone() };` add:
 
@@ -1849,7 +1903,7 @@ In `render`, `can_restore` becomes:
             && self.preview.as_ref().is_some_and(|preview| preview.historical_bytes.is_some());
 ```
 
-- [ ] **Step 5: Restore a missing file and ask nothing for a fragment**
+- [x] **Step 5: Restore a missing file and ask nothing for a fragment**
 
 In `restore`, replace the guard
 
@@ -1870,25 +1924,43 @@ with
 Add above the `window.prompt(` call:
 
 ```rust
-        let restored_name = source
-            .file_name()
-            .map_or_else(|| source.display().to_string(), |name| name.to_string_lossy().to_owned());
+        let restored_name = source.file_name().map_or_else(
+            || source.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
         let restored_time = preview.entry.revision.timestamp_label();
+        let deleted = preview.entry.revision.is_deleted();
+        let (title, detail) = if deleted {
+            (
+                format!("Restore deleted {restored_name}?"),
+                "The file is written to disk with the contents recorded before it was deleted."
+                    .to_owned(),
+            )
+        } else {
+            (
+                format!("Restore {restored_name} to {restored_time}?"),
+                "The current contents are saved as a revision first. Then the file is written to disk."
+                    .to_owned(),
+            )
+        };
 ```
 
-and give the whole-file prompt its new title and body:
+Build the prompt only for a whole-file restore: `window.prompt` registers the prompt as soon as it is called, so a fragment restore must not call it.
 
 ```rust
-        let confirmation = window.prompt(
-            PromptLevel::Info,
-            &format!("Restore {restored_name} to {restored_time}?"),
-            Some("The current contents are saved as a revision first. Then the file is written to disk."),
-            &["Restore", "Cancel"],
-            cx,
-        );
+        // A fragment replaces only the previewed lines, so it needs no confirmation.
+        let confirmation = fragment.is_none().then(|| {
+            window.prompt(
+                PromptLevel::Info,
+                &title,
+                Some(&detail),
+                &["Restore", "Cancel"],
+                cx,
+            )
+        });
 ```
 
-The platform shows a prompt only once its future is polled, so a fragment restore skips the poll. At the top of the spawned task's `async { ... }` block replace `if confirmation.await != Ok(0) {` with:
+At the top of the spawned task's `async { ... }` block replace `if confirmation.await != Ok(0) {` with:
 
 ```rust
                 let confirmed = if fragment.is_some() {
@@ -1898,8 +1970,6 @@ The platform shows a prompt only once its future is polled, so a fragment restor
                 };
                 if confirmed != Ok(0) {
 ```
-
-If the fragment test still sees a pending prompt, the platform registers prompts eagerly: build the prompt inside `cx.spawn_in` only for whole-file restores instead.
 
 In the background task that writes the checkpoints, replace
 
@@ -1927,7 +1997,7 @@ with
                     }
 ```
 
-- [ ] **Step 6: Say what was restored**
+- [x] **Step 6: Say what was restored**
 
 Add the field `notice: Option<String>` to `HistoryView`, initialized with `None`. It is a message shown once the next load finishes.
 
@@ -1968,12 +2038,67 @@ In `select`'s completion closure, replace the status assignment with:
                         });
 ```
 
-- [ ] **Step 7: Run the tests**
+- [x] **Step 6b: Record no empty revision for a missing file**
 
-Run: `VIEW-TESTS`
-Expected: the three new tests pass and the older test still passes. If `test_local_history_restores_a_deleted_file` cannot open a buffer, check that the call goes through `project.open_buffer`: the buffer store opens a missing local file as a buffer whose disk state is `Deleted`.
+Opening a missing file adds a buffer that is new and empty, and `add_buffer` would record an empty revision for it. In `record_local_history` of `crates/project/src/buffer_store.rs` bind the disk state and add one more reason to skip:
 
-- [ ] **Step 8: Commit**
+```rust
+            let disk_state = file.disk_state();
+            if file.is_private()
+                || matches!(disk_state, DiskState::Deleted | DiskState::Historic { .. })
+                // A new file that is still empty has nothing to recover.
+                || (disk_state == DiskState::New && buffer.text_snapshot().is_empty())
+            {
+                return;
+            }
+```
+
+Cover it in `mod tests` of `crates/project/src/project.rs`:
+
+```rust
+    #[gpui::test]
+    async fn test_local_history_records_no_empty_revision_for_a_missing_file(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "current\n").unwrap();
+        let (project, history, writer) =
+            Project::test_with_local_history(&root, directory.path().join("history"), cx).await;
+        writer.flush_all().await.unwrap();
+        std::fs::remove_file(&path).unwrap();
+        project
+            .update(cx, |project, cx| {
+                let (worktree, relative_path) = project.find_worktree(&path, cx).unwrap();
+                project.open_buffer(
+                    ProjectPath {
+                        worktree_id: worktree.read(cx).id(),
+                        path: relative_path,
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        writer.flush_all().await.unwrap();
+        assert_eq!(recorded(&history, &path), ["current\n"]);
+    }
+```
+
+Without the new condition the test records `["current\n", ""]`.
+
+- [x] **Step 7: Run the tests**
+
+Run: `VIEW-TESTS` and `PROJECT-TESTS`
+Expected: the three new view tests, the new project test and the older tests pass.
+
+- [x] **Step 7b: Keep every changed line formattable**
+
+rustfmt gives up on a whole statement without a warning when a string literal in it cannot fit on a line, which is why parts of this file were never formatted. Check the functions this task changed with `awk 'length($0) > 100 { print FNR }' crates/editor/src/local_history_view.rs` and split long messages with a `\` at the end of the line, as the restore notice does.
+
+- [x] **Step 8: Commit**
 
 ```bash
 cargo fmt --all

@@ -7739,4 +7739,34 @@ mod tests {
             ]
         );
     }
+
+    #[gpui::test]
+    async fn test_local_history_records_no_empty_revision_for_a_missing_file(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "current\n").unwrap();
+        let (project, history, writer) =
+            Project::test_with_local_history(&root, directory.path().join("history"), cx).await;
+        writer.flush_all().await.unwrap();
+        std::fs::remove_file(&path).unwrap();
+        project
+            .update(cx, |project, cx| {
+                let (worktree, relative_path) = project.find_worktree(&path, cx).unwrap();
+                project.open_buffer(
+                    ProjectPath {
+                        worktree_id: worktree.read(cx).id(),
+                        path: relative_path,
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        writer.flush_all().await.unwrap();
+        assert_eq!(recorded(&history, &path), ["current\n"]);
+    }
 }
