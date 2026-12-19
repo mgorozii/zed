@@ -1541,7 +1541,7 @@ Nothing in `HistoryView` may resolve the default store location: tests must be a
 - Consumes: `HistoryWriter::new`, `flush`, `label`, `shared` (Task 1).
 - Produces: `HistoryView::new(scope: PathBuf, scopes: Vec<PathBuf>, file_scope: bool, history: LocalHistory, writer: Option<HistoryWriter>, project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self`; free helpers `async fn flush_history(writer: Option<HistoryWriter>) -> std::io::Result<()>` and `async fn put_history_label(writer: Option<HistoryWriter>, scope: PathBuf, name: String) -> std::io::Result<HistoryLabel>`; field `history: LocalHistory` (pub(crate) so the test module can read it).
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 In `mod tests` of `local_history_view.rs`, change the constructor call of `test_local_history_diff_blocks_preserve_selectable_source_text` to pass a temporary store and no writer:
 
@@ -1562,12 +1562,12 @@ In `mod tests` of `local_history_view.rs`, change the constructor call of `test_
         });
 ```
 
-- [ ] **Step 2: Run it to verify it fails**
+- [x] **Step 2: Run it to verify it fails**
 
 Run: `VIEW-TESTS`
 Expected: compile error (`HistoryView::new` takes 5 arguments).
 
-- [ ] **Step 3: Thread the store and writer through the view**
+- [x] **Step 3: Thread the store and writer through the view**
 
 Imports: add `HistoryWriter` to the `project::local_history::{...}` list.
 
@@ -1618,14 +1618,16 @@ In each of `refresh`, `put_label`, `configure_retention`, `export`, `export_scop
 3. replace every `LocalHistory::flush_pending().await?` with `flush_history(writer.clone()).await?`;
 4. replace `LocalHistory::put_label(recovery_scope, "Before Local History recovery".into()).await?` with `put_history_label(writer, recovery_scope, "Before Local History recovery".into()).await?`.
 
-Then remove `LocalHistory::flush_pending` and `LocalHistory::put_label` from `crates/project/src/local_history.rs`.
+Add `tempfile.workspace = true` to `[dev-dependencies]` of `crates/editor/Cargo.toml` and run once without `--locked`.
 
-- [ ] **Step 4: Run the tests**
+Where a method hands `history` to `cx.background_spawn(async move { ... })` and needs it again afterwards, clone before the spawn and move the clone in. A clone written as the first line inside the `async move` block still captures the outer value, which fails with "use of moved value".
+
+- [x] **Step 4: Run the tests**
 
 Run: `VIEW-TESTS` and `cargo check --locked -p gpui_platform -p editor -p project_panel --features gpui_platform/runtime_shaders`
 Expected: the test passes; the check ends without errors. `grep -n 'default_location\|flush_pending\|LocalHistory::put_label' crates/editor/src/local_history_view.rs` prints nothing.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 cargo fmt --all

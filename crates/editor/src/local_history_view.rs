@@ -12,8 +12,9 @@ use language::{Buffer, Capability};
 use project::{
     Project, ProjectPath,
     local_history::{
-        HistoryHunk, HistoryLabel, LocalHistory, TimelineEntry, history_hunks, history_patch,
-        read_live_file, restore_fragment, save_history_patch, validate_recovery_target,
+        HistoryHunk, HistoryLabel, HistoryWriter, LocalHistory, TimelineEntry, history_hunks,
+        history_patch, read_live_file, restore_fragment, save_history_patch,
+        validate_recovery_target,
     },
 };
 use std::{ops::Range, path::PathBuf, sync::Arc};
@@ -54,6 +55,8 @@ pub fn open_paths(paths: Vec<(PathBuf, bool)>, project: Entity<Project>, cx: &mu
         }
         return;
     };
+    let history = LocalHistory::default_location();
+    let writer = HistoryWriter::shared().ok();
     cx.open_window(
         WindowOptions {
             titlebar: Some(TitlebarOptions {
@@ -65,7 +68,9 @@ pub fn open_paths(paths: Vec<(PathBuf, bool)>, project: Entity<Project>, cx: &mu
         },
         move |window, cx| {
             cx.new(|cx| {
-                let mut view = HistoryView::new(scope, scopes, file_scope, project, window, cx);
+                let mut view = HistoryView::new(
+                    scope, scopes, file_scope, history, writer, project, window, cx,
+                );
                 view.refresh(window, cx);
                 view
             })
@@ -112,6 +117,8 @@ struct PreparedRemoval {
 }
 
 struct HistoryView {
+    pub(crate) history: LocalHistory,
+    writer: Option<HistoryWriter>,
     scope: PathBuf,
     scopes: Vec<PathBuf>,
     file_scope: bool,
@@ -137,16 +144,38 @@ struct HistoryView {
     busy: bool,
 }
 
+async fn flush_history(writer: Option<HistoryWriter>) -> std::io::Result<()> {
+    match writer {
+        Some(writer) => writer.flush().await,
+        None => Ok(()),
+    }
+}
+
+async fn put_history_label(
+    writer: Option<HistoryWriter>,
+    scope: PathBuf,
+    name: String,
+) -> std::io::Result<HistoryLabel> {
+    writer
+        .ok_or_else(|| std::io::Error::other("Local History is unavailable"))?
+        .label(scope, name)
+        .await
+}
+
 impl HistoryView {
     fn new(
         scope: PathBuf,
         scopes: Vec<PathBuf>,
         file_scope: bool,
+        history: LocalHistory,
+        writer: Option<HistoryWriter>,
         project: Entity<Project>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let this = Self {
+            history,
+            writer,
             scope,
             scopes,
             file_scope,
@@ -488,8 +517,9 @@ impl HistoryView {
         let scope = self.scope.clone();
         self.busy = true;
         self.status = "Saving checkpoint…".into();
+        let writer = self.writer.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let result = LocalHistory::put_label(scope, name).await;
+            let result = put_history_label(writer, scope, name).await;
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
@@ -535,11 +565,13 @@ impl HistoryView {
         let scopes = self.scopes.clone();
         let file_scope = self.file_scope;
         let query = self.search_input.read(cx).text(cx);
+        let history = self.history.clone();
+        let writer = self.writer.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
-                LocalHistory::flush_pending().await?;
+                flush_history(writer.clone()).await?;
+                let history = history.clone();
                 cx.background_spawn(async move {
-                    let history = LocalHistory::default_location();
                     let mut entries = if file_scope {
                         history.file_timeline(&scope)?
                     } else {
@@ -712,14 +744,16 @@ impl HistoryView {
             &["Apply", "Cancel"], cx,
         );
         self.busy = true;
+        let history = self.history.clone();
+        let writer = self.writer.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
                 if confirmation.await != Ok(0) {
                     return Ok::<_, std::io::Error>(None);
                 }
-                LocalHistory::flush_pending().await?;
+                flush_history(writer.clone()).await?;
+                let history = history.clone();
                 cx.background_spawn(async move {
-                    let history = LocalHistory::default_location();
                     history.set_retention_days(days)?;
                     history.prune_expired().map(Some)
                 })
@@ -759,14 +793,16 @@ impl HistoryView {
             .unwrap_or_else(|| scope.clone());
         let picker = cx.prompt_for_new_path(&parent, Some("local-history-scope.patch"));
         self.busy = true;
+        let history = self.history.clone();
+        let writer = self.writer.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
                 let Some(destination) = picker.await?? else {
                     return Ok::<_, anyhow::Error>(None);
                 };
-                LocalHistory::flush_pending().await?;
+                flush_history(writer.clone()).await?;
+                let history = history.clone();
                 cx.background_spawn(async move {
-                    let history = LocalHistory::default_location();
                     let patch = if file_scope {
                         history.patch_states(
                             &scope,
@@ -896,15 +932,17 @@ impl HistoryView {
         });
         self.busy = true;
         self.status = "Choose export location…".into();
+        let history = self.history.clone();
+        let writer = self.writer.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
                 let Some(parent) = picker.await??.and_then(|paths| paths.into_iter().next()) else {
                     return Ok::<_, anyhow::Error>(None);
                 };
-                LocalHistory::flush_pending().await?;
+                flush_history(writer.clone()).await?;
+                let history = history.clone();
                 let folder = cx
                     .background_spawn(async move {
-                        let history = LocalHistory::default_location();
                         if file_scope {
                             history.export_states(
                                 &scope,
@@ -953,15 +991,17 @@ impl HistoryView {
         let project = self.project.clone();
         self.busy = true;
         self.status = "Preparing recovery plan…".into();
+        let history = self.history.clone();
+        let writer = self.writer.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
-                LocalHistory::flush_pending().await?;
+                flush_history(writer.clone()).await?;
                 let recovery_scope = scope.clone();
+                let plan_history = history.clone();
                 let (targets, removals, unknown_count) = cx.background_spawn(async move {
-                    let history = LocalHistory::default_location();
-                    let mut plan = history.recovery_plan(&scopes, timestamp)?;
+                    let mut plan = plan_history.recovery_plan(&scopes, timestamp)?;
                     if file_scope {
-                        plan.restore = history.file_state_at(&scope, timestamp)?;
+                        plan.restore = plan_history.file_state_at(&scope, timestamp)?;
                         if !plan.restore.is_empty() { plan.remove.clear(); }
                     }
                     let mut removals = Vec::new();
@@ -1044,7 +1084,7 @@ impl HistoryView {
                         prepared_removals.push(PreparedRemoval { source, worktree_root, project_path, disk, buffer });
                     }
                 }
-                LocalHistory::flush_pending().await?;
+                flush_history(writer.clone()).await?;
                 let mut checkpoints = prepared.iter().map(|file| {
                     let live = file.buffer.read_with(cx, |buffer, _| buffer.text_snapshot().text_with_line_endings());
                     (file.source.clone(), file.worktree_root.clone(), file.disk.clone(), Some(live))
@@ -1054,8 +1094,8 @@ impl HistoryView {
                     (file.source.clone(), file.worktree_root.clone(), Some(file.disk.clone()), live)
                 }));
                 if checkpoints.is_empty() { return Ok(Some((0, 0, unknown_count))); }
+                let history = history.clone();
                 cx.background_spawn(async move {
-                    let history = LocalHistory::default_location();
                     for (source, root, disk, live) in checkpoints {
                         validate_recovery_target(&root, &source)?;
                         if read_live_file(&source)? != disk {
@@ -1071,7 +1111,12 @@ impl HistoryView {
                 }).await?;
                 // This named marker survives cancellation, failures and crashes
                 // after the preflight, making pre-recovery states discoverable.
-                LocalHistory::put_label(recovery_scope, "Before Local History recovery".into()).await?;
+                put_history_label(
+                    writer.clone(),
+                    recovery_scope,
+                    "Before Local History recovery".into(),
+                )
+                .await?;
                 for file in &prepared {
                     let unchanged = file.buffer.read_with(cx, |buffer, _| buffer.version() == file.version && buffer.text() == file.current && buffer.capability() == Capability::ReadWrite);
                     anyhow::ensure!(unchanged, "{} changed during planning", file.source.display());
@@ -1146,7 +1191,7 @@ impl HistoryView {
                     }
                     trashed += 1;
                 }
-                LocalHistory::flush_pending().await?;
+                flush_history(writer.clone()).await?;
                 Ok(Some((restored, trashed, unknown_count)))
             }.await;
             this.update_in(cx, |this, _, cx| {
@@ -1224,6 +1269,8 @@ impl HistoryView {
         );
         self.busy = true;
         self.status = "Checkpointing current file before recovery…".into();
+        let history = self.history.clone();
+        let writer = self.writer.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
                 if confirmation.await != Ok(0) {
@@ -1252,12 +1299,12 @@ impl HistoryView {
                     current == expected,
                     "File changed since preview; refresh and try again"
                 );
-                LocalHistory::flush_pending().await?;
+                flush_history(writer.clone()).await?;
                 let source_for_checkpoint = source.clone();
+                let history = history.clone();
                 cx.background_spawn(async move {
                     let source = source_for_checkpoint;
                     validate_recovery_target(&worktree_root, &source)?;
-                    let history = LocalHistory::default_location();
                     // Preserve the on-disk state as well as an unsaved live buffer.
                     let disk = read_live_file(&source)?;
                     if disk != expected_disk {
@@ -1296,7 +1343,7 @@ impl HistoryView {
                 project
                     .update(cx, |project, cx| project.save_buffer(buffer, cx))
                     .await?;
-                LocalHistory::flush_pending().await?;
+                flush_history(writer.clone()).await?;
                 Ok::<_, anyhow::Error>(true)
             }
             .await;
@@ -1450,8 +1497,19 @@ mod tests {
             .await;
         let project = Project::test(fs, [root.as_path()], cx).await;
         let path = root.join("file");
+        let store = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(store.path().to_owned());
         let view = cx.add_window(|window, cx| {
-            HistoryView::new(path.clone(), vec![path], true, project, window, cx)
+            HistoryView::new(
+                path.clone(),
+                vec![path],
+                true,
+                history,
+                None,
+                project,
+                window,
+                cx,
+            )
         });
         view.update(cx, |view, window, cx| {
             let old = "same\nold\nextra\nlast\n";
