@@ -78,7 +78,7 @@ Remove `Buffer::set_revision_observer` and `language::local_history_patch`. `Buf
 
 - Revision times are local and short, in the platform's own format: "Today at …", "Yesterday at …", then date and time, through `time_format::TimestampFormat::EnhancedAbsolute`.
 - Rows are one line, `time · path relative to the scope · marker`, truncated with an ellipsis.
-- Keyboard: the revision list has focus when the window opens; up, down, Home, End, PageUp and PageDown move the selection and load the preview; Enter in the search field runs the search; Enter in the name field puts the label; Esc closes the window. Keys use the global `menu::` actions, so no keymap file changes. A selection change is not blocked by a preview that is still loading; the stale result is discarded.
+- Keyboard: the revision list has focus when the window opens; up and down move the selection and load the preview, PageUp and PageDown jump to its ends; Enter in the search field runs the search; Enter in the name field puts the label; Esc closes the window. Keys use the global `menu::` actions, so no keymap file changes. A selection change is not blocked by a preview that is still loading; the stale result is discarded.
 - When the file is above the cap, the timeline says that new revisions are not recorded, whether or not older revisions exist.
 - Refresh keeps the retention text and selects the previously selected revision when it is still listed.
 - Status: "Restored `<file>` to `<time>`; previous contents saved as a revision" after a restore; folder recovery reloads the list on success; kept files are counted.

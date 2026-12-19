@@ -1,0 +1,3113 @@
+# Local History Hardening Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Make PR #1's Local History trustworthy for daily use (bounded capture, no lost deletions, recoverable deleted files, a window that can be driven from the keyboard, destructive paths under test) and merge it into the fork's `main`.
+
+**Architecture:** A single worker thread owns all writes to `crates/project/src/local_history.rs`. It serves foreground commands (edits, labels, moves, deletions, flush replies) before parked disk observations. `BufferStore` feeds it from buffer events and worktree scans; `HistoryView` receives its store root and writer from the caller, so tests run against a temporary directory.
+
+**Tech Stack:** Rust, GPUI (`TestAppContext`, `VisualTestContext`), `tempfile`, `zstd`, `sha2`, `time` + `time_format` crates.
+
+**Spec:** `docs/superpowers/specs/2026-12-19-local-history-hardening-design.md`
+
+## Global Constraints
+
+- Work in `/Users/max/projects/zed-pr-check` on branch `feature/local-history-tdd`. Every cargo command starts with `export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0`.
+- This machine has no full Xcode: add `-p gpui_platform --features gpui_platform/runtime_shaders` to every `cargo test` and pass the same feature to `./script/clippy`.
+- Repo rules (`AGENTS.md`): no `unwrap()`/`expect()`/`let _ =` on fallible operations in production code (tests may), full-word names, no comments that restate code, `./script/clippy` instead of `cargo clippy`, GPUI executor timers in tests.
+- Commit style of this branch: `type(scope): imperative summary`, e.g. `fix(local-history): keep deletions out of the parked queue`. End every commit message with `Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>`.
+- Run `cargo fmt --all` before every commit.
+- TDD: red (test fails), green (minimal code), refactor. Never write implementation before the failing test ran.
+- Shortcuts used below:
+  - **STORAGE-TESTS** = `cargo test --locked -p gpui_platform -p project --features gpui_platform/runtime_shaders --lib local_history::tests`
+  - **PROJECT-TESTS** = `cargo test --locked -p gpui_platform -p project --features gpui_platform/runtime_shaders --lib`
+  - **VIEW-TESTS** = `cargo test --locked -p gpui_platform -p editor --features gpui_platform/runtime_shaders --lib local_history_view::tests`
+- Storage tests live in `mod tests` at the bottom of `crates/project/src/local_history.rs`. Its helpers: `file(name) -> PathBuf` (an absolute fake path) and `contents(&history, &path) -> Vec<Vec<u8>>` (recorded contents in time order).
+
+## File Map
+
+- `crates/project/src/local_history.rs` — store (revisions, labels, moves, retention, recovery plans) and the writer thread. Changed by Tasks 1, 2, 3, 5.
+- `crates/project/src/buffer_store.rs` — capture: buffer events and worktree scans. Task 4.
+- `crates/project/src/project.rs` — `test_with_local_history` constructor and capture tests. Task 4.
+- `crates/language/src/buffer.rs`, `crates/language/src/language.rs` — Local History API removed. Task 4.
+- `crates/editor/src/local_history_view.rs` — the window. Tasks 5 to 10.
+- `crates/editor/Cargo.toml`, `crates/project/Cargo.toml`, `Cargo.lock` — dependencies. Tasks 4, 8.
+- `crates/project/LOCAL_HISTORY.md`, `.github/workflows/local_history_tests.yml`, PR title and body. Task 11.
+
+---
+
+### Task 1: Writer serves edits before disk observations and skips large files
+
+The worker must never let typing wait behind a scan, must never park a deletion, must merge superseded revisions under backlog, and must not capture files above 1 MiB.
+
+**Files:**
+- Modify: `crates/project/src/local_history.rs` (everything from `struct PendingRevision` to the end of `impl HistoryWriter`; tests at the end of the file)
+
+**Interfaces:**
+- Produces: `pub const MAX_RECORDED_FILE_BYTES: u64`; `pub struct HistoryWriter` (now public) with `pub fn shared()`, `pub fn new(history: LocalHistory) -> io::Result<Self>`, `pub async fn flush(&self) -> io::Result<()>`, `pub async fn label(&self, scope: PathBuf, name: String) -> io::Result<HistoryLabel>`, `pub(crate) fn record(&self, path: PathBuf, snapshot: text::BufferSnapshot)`, `pub(crate) fn record_disk(&self, path: PathBuf)`, `pub(crate) fn record_disk_creation(&self, path: PathBuf)`, `pub(crate) fn record_disk_deletion(&self, path: PathBuf)`, `pub(crate) fn record_move(&self, from: PathBuf, to: PathBuf)`, `#[cfg(any(test, feature = "test-support"))] pub async fn flush_all(&self) -> io::Result<()>`.
+- Removes: `record_disk(path, deleted: bool)` (the two-argument form).
+
+- [ ] **Step 1: Add two test helpers to `mod tests`**
+
+```rust
+    fn snapshot(text: &str) -> text::BufferSnapshot {
+        text::Buffer::new(
+            text::ReplicaId::LOCAL,
+            text::BufferId::new(1).unwrap(),
+            text,
+        )
+        .into_snapshot()
+    }
+
+    fn temporary_writer() -> (tempfile::TempDir, HistoryWriter, LocalHistory) {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let writer = HistoryWriter::new(history.clone()).unwrap();
+        (directory, writer, history)
+    }
+```
+
+- [ ] **Step 2: Write the failing tests**
+
+```rust
+    #[test]
+    fn foreground_commands_run_before_parked_observations() {
+        let mut foreground = VecDeque::from([
+            HistoryCommand::Record(PendingRevision {
+                path: file("typed"),
+                snapshot: snapshot("typed"),
+                timestamp_nanos: 1,
+            }),
+            HistoryCommand::Flush(oneshot::channel().0),
+        ]);
+        let mut baseline = Baseline::default();
+        baseline.park(DiskObservation {
+            path: file("observed"),
+            timestamp_nanos: 2,
+            created: false,
+        });
+        assert!(matches!(
+            next_command(&mut foreground, &mut baseline),
+            Some(HistoryCommand::Record(_))
+        ));
+        assert!(matches!(
+            next_command(&mut foreground, &mut baseline),
+            Some(HistoryCommand::Flush(_))
+        ));
+        assert!(matches!(
+            next_command(&mut foreground, &mut baseline),
+            Some(HistoryCommand::Disk(_))
+        ));
+        assert!(next_command(&mut foreground, &mut baseline).is_none());
+    }
+
+    #[test]
+    fn drain_waits_for_parked_observations() {
+        let mut foreground =
+            VecDeque::from([HistoryCommand::Drain(oneshot::channel().0)]);
+        let mut baseline = Baseline::default();
+        baseline.park(DiskObservation {
+            path: file("observed"),
+            timestamp_nanos: 2,
+            created: false,
+        });
+        assert!(matches!(
+            next_command(&mut foreground, &mut baseline),
+            Some(HistoryCommand::Disk(_))
+        ));
+        assert!(matches!(
+            next_command(&mut foreground, &mut baseline),
+            Some(HistoryCommand::Drain(_))
+        ));
+    }
+
+    #[test]
+    fn parked_observations_of_one_path_are_kept_once() {
+        let mut baseline = Baseline::default();
+        for created in [false, true] {
+            baseline.park(DiskObservation {
+                path: file("observed"),
+                timestamp_nanos: 1,
+                created,
+            });
+        }
+        assert!(baseline.pop().unwrap().created);
+        assert!(baseline.is_empty());
+    }
+
+    #[test]
+    fn superseded_revisions_are_dropped_up_to_the_next_barrier() {
+        let revision = |path: &str, text: &str| {
+            HistoryCommand::Record(PendingRevision {
+                path: file(path),
+                snapshot: snapshot(text),
+                timestamp_nanos: 1,
+            })
+        };
+        let mut queued = VecDeque::from([
+            revision("a", "older"),
+            revision("b", "other file"),
+            revision("a", "newer"),
+        ]);
+        assert!(superseded(
+            &PendingRevision {
+                path: file("a"),
+                snapshot: snapshot("oldest"),
+                timestamp_nanos: 1,
+            },
+            &queued
+        ));
+        queued.push_front(HistoryCommand::Flush(oneshot::channel().0));
+        assert!(!superseded(
+            &PendingRevision {
+                path: file("a"),
+                snapshot: snapshot("oldest"),
+                timestamp_nanos: 1,
+            },
+            &queued
+        ));
+    }
+
+    #[test]
+    fn writer_keeps_only_the_newest_queued_revision_of_a_file() {
+        let (_directory, writer, history) = temporary_writer();
+        let path = file("typed");
+        // The worker cannot finish the first revision while the lock is held.
+        let lock = history.lock().unwrap();
+        for text in 0..50 {
+            writer.record(path.clone(), snapshot(&text.to_string()));
+        }
+        drop(lock);
+        futures::executor::block_on(writer.flush()).unwrap();
+        let recorded = contents(&history, &path);
+        assert!(recorded.len() <= 2, "{recorded:?}");
+        assert_eq!(recorded.last().unwrap(), b"49");
+    }
+
+    #[test]
+    fn writer_records_a_deletion_before_parked_observations() {
+        let (directory, writer, history) = temporary_writer();
+        let victim = directory.path().join("victim");
+        std::fs::write(&victim, b"victim").unwrap();
+        writer.record_disk(victim.clone());
+        futures::executor::block_on(writer.flush_all()).unwrap();
+        std::fs::remove_file(&victim).unwrap();
+        // Enough parked observations to keep the worker busy after the reply.
+        for index in 0..500 {
+            let observed = directory.path().join("observed-{index}");
+            std::fs::write(&observed, b"observed").unwrap();
+            writer.record_disk(observed);
+        }
+        writer.record_disk_deletion(victim.clone());
+        futures::executor::block_on(writer.flush()).unwrap();
+        assert!(history
+            .revisions(&victim)
+            .unwrap()
+            .last()
+            .unwrap()
+            .is_deleted());
+        futures::executor::block_on(writer.flush_all()).unwrap();
+    }
+
+    #[test]
+    fn writer_skips_editor_revisions_above_the_size_cap() {
+        let (_directory, writer, history) = temporary_writer();
+        let path = file("large");
+        let large = "a".repeat(MAX_RECORDED_FILE_BYTES as usize + 1);
+        writer.record(path.clone(), snapshot(&large));
+        writer.record(path.clone(), snapshot("small"));
+        futures::executor::block_on(writer.flush()).unwrap();
+        assert_eq!(contents(&history, &path), vec![b"small".to_vec()]);
+    }
+
+    #[test]
+    fn writer_skips_disk_observations_above_the_size_cap() {
+        let (directory, writer, history) = temporary_writer();
+        let path = directory.path().join("large");
+        let large = vec![b'a'; MAX_RECORDED_FILE_BYTES as usize + 1];
+        std::fs::write(&path, large).unwrap();
+        writer.record_disk(path.clone());
+        futures::executor::block_on(writer.flush_all()).unwrap();
+        assert!(history.revisions(&path).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_cannot_be_recorded_does_not_break_labels() {
+        use std::os::unix::ffi::OsStrExt;
+        let (_directory, writer, history) = temporary_writer();
+        let odd = PathBuf::from(std::ffi::OsStr::from_bytes(
+            b"/project/latin-\xff",
+        ));
+        writer.record_disk_creation(odd);
+        let label = futures::executor::block_on(writer.label(file("project"), "before refactor".into()))
+            .unwrap();
+        assert_eq!(label.name, "before refactor");
+        assert_eq!(history.labels(&file("project")).unwrap().len(), 1);
+    }
+```
+
+- [ ] **Step 3: Run the tests to verify they fail**
+
+Run: `STORAGE-TESTS`
+Expected: compile errors (`HistoryCommand::Drain`, `Baseline`, `DiskObservation`, `next_command`, `superseded`, `MAX_RECORDED_FILE_BYTES`, `record_disk_deletion` do not exist).
+
+- [ ] **Step 4: Replace the writer**
+
+In `mod tests`, extend the imports with `use std::collections::VecDeque;` after `use super::*;`. At the top of the file extend `collections::BTreeMap` to `collections::{BTreeMap, HashSet, VecDeque}` and add `use util::ResultExt as _;` next to the existing `use` lines (match how `crates/project/src/buffer_store.rs` imports `ResultExt`).
+
+Replace everything from `struct PendingRevision` down to the end of `impl HistoryWriter` with:
+
+```rust
+/// Largest file that is captured automatically. Checkpoints taken before a
+/// recovery are never skipped.
+pub const MAX_RECORDED_FILE_BYTES: u64 = 1024 * 1024;
+
+struct PendingRevision {
+    path: PathBuf,
+    snapshot: text::BufferSnapshot,
+    timestamp_nanos: u128,
+}
+
+/// A file's contents as a worktree scan saw them on disk.
+struct DiskObservation {
+    path: PathBuf,
+    timestamp_nanos: u128,
+    created: bool,
+}
+
+enum HistoryCommand {
+    Record(PendingRevision),
+    Disk(DiskObservation),
+    Deleted(PathBuf, u128),
+    Label(PathBuf, String, oneshot::Sender<io::Result<HistoryLabel>>),
+    Move(PathBuf, PathBuf),
+    Flush(oneshot::Sender<io::Result<()>>),
+    /// Test support: replies once the parked observations are written too.
+    #[cfg(any(test, feature = "test-support"))]
+    Drain(oneshot::Sender<io::Result<()>>),
+}
+
+impl HistoryCommand {
+    /// Its caller must see everything queued before it.
+    fn is_barrier(&self) -> bool {
+        match self {
+            Self::Flush(_) | Self::Label(..) => true,
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Drain(_) => true,
+            _ => false,
+        }
+    }
+
+    fn waits_for_baseline(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        if matches!(self, Self::Drain(_)) {
+            return true;
+        }
+        false
+    }
+}
+
+/// Disk observations wait here while a foreground command is pending.
+#[derive(Default)]
+struct Baseline {
+    parked: HashSet<PathBuf>,
+    queue: VecDeque<DiskObservation>,
+}
+
+impl Baseline {
+    fn park(&mut self, observation: DiskObservation) {
+        if self.parked.insert(observation.path.clone()) {
+            self.queue.push_back(observation);
+        } else if let Some(waiting) = self
+            .queue
+            .iter_mut()
+            .find(|waiting| waiting.path == observation.path)
+        {
+            *waiting = observation;
+        }
+    }
+
+    fn pop(&mut self) -> Option<DiskObservation> {
+        let observation = self.queue.pop_front()?;
+        self.parked.remove(&observation.path);
+        Some(observation)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+}
+
+fn superseded(revision: &PendingRevision, queued: &VecDeque<HistoryCommand>) -> bool {
+    queued
+        .iter()
+        .take_while(|command| !command.is_barrier())
+        .any(|command| {
+            matches!(command, HistoryCommand::Record(other) if other.path == revision.path)
+        })
+}
+
+/// Foreground commands never wait for parked observations, and a revision is
+/// dropped when a newer revision of the same file is already queued, so a slow
+/// disk cannot turn typing into a backlog.
+fn next_command(
+    foreground: &mut VecDeque<HistoryCommand>,
+    baseline: &mut Baseline,
+) -> Option<HistoryCommand> {
+    loop {
+        match foreground.front() {
+            Some(command) if command.waits_for_baseline() && !baseline.is_empty() => {
+                return baseline.pop().map(HistoryCommand::Disk);
+            }
+            Some(_) => {
+                let command = foreground.pop_front()?;
+                if matches!(&command, HistoryCommand::Record(revision) if superseded(revision, foreground)) {
+                    continue;
+                }
+                return Some(command);
+            }
+            None => return baseline.pop().map(HistoryCommand::Disk),
+        }
+    }
+}
+
+fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
+
+/// Err only when the store itself failed. A file that cannot be observed is skipped.
+fn observe_disk(history: &LocalHistory, observation: &DiskObservation) -> io::Result<()> {
+    let DiskObservation {
+        path,
+        timestamp_nanos,
+        created,
+    } = observation;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            log::warn!("Local History skipped {}: {error}", path.display());
+            return Ok(());
+        }
+    };
+    if !metadata.is_file() || metadata.len() > MAX_RECORDED_FILE_BYTES {
+        return Ok(());
+    }
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            log::warn!("Local History skipped {}: {error}", path.display());
+            return Ok(());
+        }
+    };
+    if *created {
+        history.record_created(path, &bytes, *timestamp_nanos)
+    } else {
+        history.record(path, &bytes, *timestamp_nanos)
+    }
+}
+
+/// A failure caused by one path leaves the store usable; only a store failure is remembered.
+fn report_path_failure(error: io::Error, path: &Path, failure: &mut Option<io::Error>) {
+    if error.kind() == io::ErrorKind::InvalidInput {
+        log::warn!("Local History skipped {}: {error}", path.display());
+    } else {
+        log::error!("Failed to record local history for {}: {error}", path.display());
+        failure = Some(error);
+    }
+}
+
+fn run_command(history: &LocalHistory, command: HistoryCommand, failure: &mut Option<io::Error>) {
+    match command {
+        HistoryCommand::Record(revision) => {
+            // The snapshot knows its byte length, so large files are rejected
+            // before their text is materialized.
+            if revision.snapshot.len() as u64 > MAX_RECORDED_FILE_BYTES {
+                log::info!(
+                    "Local History does not track files larger than {MAX_RECORDED_FILE_BYTES} bytes: {}",
+                    revision.path.display()
+                );
+                return;
+            }
+            let contents = revision.snapshot.text_with_line_endings();
+            if let Err(error) = history.record(
+                &revision.path,
+                contents.as_bytes(),
+                revision.timestamp_nanos,
+            ) {
+                log::error!("Failed to record local history: {error}");
+                failure = Some(error);
+            }
+        }
+        HistoryCommand::Disk(observation) => {
+            if let Err(error) = observe_disk(history, &observation) {
+                report_path_failure(error, &observation.path, failure);
+            }
+        }
+        HistoryCommand::Deleted(path, timestamp) => {
+            // A removed entry can also be a rename or a scan artifact.
+            if !path.exists()
+                && let Err(error) = history.record_deleted(&path, timestamp)
+            {
+                report_path_failure(error, &path, failure);
+            }
+        }
+        HistoryCommand::Move(from, to) => {
+            if let Err(error) = history.record_move_at(&from, &to, now_nanos()) {
+                report_path_failure(error, &from, failure);
+            }
+        }
+        HistoryCommand::Label(scope, name, done) => {
+            let result = match &failure {
+                Some(error) => Err(io::Error::other(format!(
+                    "earlier history write failed: {error}"
+                ))),
+                None => history.put_label_at(&scope, &name, now_nanos()),
+            };
+            done.send(result).log_err();
+        }
+        HistoryCommand::Flush(done) => {
+            done.send(failure.take().map_or(Ok(()), Err)).log_err();
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        HistoryCommand::Drain(done) => {
+            done.send(failure.take().map_or(Ok(()), Err)).log_err();
+        }
+    }
+}
+
+/// One writer per local buffer store. Disk I/O and text materialization
+/// happen on the worker, never on the editor's UI thread.
+#[derive(Clone)]
+pub struct HistoryWriter {
+    sender: mpsc::Sender<HistoryCommand>,
+}
+
+impl HistoryWriter {
+    pub fn shared() -> io::Result<Self> {
+        static WRITER: OnceLock<HistoryWriter> = OnceLock::new();
+        if let Some(writer) = WRITER.get() {
+            return Ok(writer.clone());
+        }
+        let writer = Self::new(LocalHistory::default_location())?;
+        // Another thread may have won the race. Either handle drives the same queue.
+        Ok(WRITER.get_or_init(|| writer).clone())
+    }
+
+    pub fn new(history: LocalHistory) -> io::Result<Self> {
+        let (sender, receiver) = mpsc::channel::<HistoryCommand>();
+        std::thread::Builder::new()
+            .name("local-history".into())
+            .spawn(move || {
+                let mut failure = None;
+                let mut last_prune = None::<std::time::Instant>;
+                let mut foreground = VecDeque::new();
+                let mut baseline = Baseline::default();
+                while let Ok(command) = receiver.recv() {
+                    for command in std::iter::once(command).chain(receiver.try_iter()) {
+                        match command {
+                            HistoryCommand::Disk(observation) => baseline.park(observation),
+                            other => foreground.push_back(other),
+                        }
+                    }
+                    while let Some(command) = next_command(&mut foreground, &mut baseline) {
+                        if last_prune.is_none_or(|last| {
+                            last.elapsed() >= std::time::Duration::from_secs(86_400)
+                        }) {
+                            if let Err(error) = history.prune_expired() {
+                                log::error!("Local history retention failed: {error}");
+                            }
+                            last_prune = Some(std::time::Instant::now());
+                        }
+                        run_command(&history, command, &mut failure);
+                    }
+                }
+            })?;
+        Ok(Self { sender })
+    }
+
+    fn send(&self, command: HistoryCommand) {
+        if self.sender.send(command).is_err() {
+            log::error!("Local history worker has stopped");
+        }
+    }
+
+    pub(crate) fn record(&self, path: PathBuf, snapshot: text::BufferSnapshot) {
+        self.send(HistoryCommand::Record(PendingRevision {
+            path,
+            snapshot,
+            timestamp_nanos: now_nanos(),
+        }));
+    }
+
+    pub(crate) fn record_disk(&self, path: PathBuf) {
+        self.send(HistoryCommand::Disk(DiskObservation {
+            path,
+            timestamp_nanos: now_nanos(),
+            created: false,
+        }));
+    }
+
+    pub(crate) fn record_disk_creation(&self, path: PathBuf) {
+        self.send(HistoryCommand::Disk(DiskObservation {
+            path,
+            timestamp_nanos: now_nanos(),
+            created: true,
+        }));
+    }
+
+    pub(crate) fn record_disk_deletion(&self, path: PathBuf) {
+        self.send(HistoryCommand::Deleted(path, now_nanos()));
+    }
+
+    pub(crate) fn record_move(&self, from: PathBuf, to: PathBuf) {
+        self.send(HistoryCommand::Move(from, to));
+    }
+
+    async fn roundtrip(
+        &self,
+        make: impl FnOnce(oneshot::Sender<io::Result<()>>) -> HistoryCommand,
+    ) -> io::Result<()> {
+        let (done, completion) = oneshot::channel();
+        self.sender
+            .send(make(done))
+            .map_err(|_| io::Error::other("local history worker has stopped"))?;
+        completion
+            .await
+            .map_err(|_| io::Error::other("local history worker has stopped"))?
+    }
+
+    /// Waits for everything queued before it, except parked disk observations.
+    pub async fn flush(&self) -> io::Result<()> {
+        self.roundtrip(HistoryCommand::Flush).await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn flush_all(&self) -> io::Result<()> {
+        self.roundtrip(HistoryCommand::Drain).await
+    }
+
+    pub async fn label(&self, scope: PathBuf, name: String) -> io::Result<HistoryLabel> {
+        let (done, completion) = oneshot::channel();
+        self.sender
+            .send(HistoryCommand::Label(scope, name, done))
+            .map_err(|_| io::Error::other("local history worker has stopped"))?;
+        completion
+            .await
+            .map_err(|_| io::Error::other("local history worker has stopped"))?
+    }
+}
+```
+
+- [ ] **Step 5: Update the two callers of the old two-argument `record_disk`**
+
+In `crates/project/src/buffer_store.rs`, in `local_worktree_entries_changed`: `history.record_disk(absolute, true);` becomes `history.record_disk_deletion(absolute);` and `history.record_disk(absolute, false)` becomes `history.record_disk(absolute)`.
+
+In the test `worker_records_closed_files_and_deletion_in_order`: `writer.record_disk(file.clone(), true);` becomes `writer.record_disk_deletion(file.clone());`, and both `writer.flush()` calls in that test become `writer.flush_all()`, because disk observations are parked now and only `flush_all` waits for them.
+
+- [ ] **Step 6: Run the tests**
+
+Run: `STORAGE-TESTS`
+Expected: all pass, including the eight new tests. If `writer_records_a_deletion_before_parked_observations` fails with the deletion missing, `Deleted` is being parked: check the `match command` in the worker loop.
+
+- [ ] **Step 7: Run the project crate**
+
+Run: `PROJECT-TESTS`
+Expected: `test result: ok.` with 0 failed.
+
+- [ ] **Step 8: Commit**
+
+```bash
+cargo fmt --all
+git add crates/project/src/local_history.rs crates/project/src/buffer_store.rs
+git commit -m "fix(local-history): serve edits before disk observations and skip large files
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+### Task 2: One bad entry no longer disables the store; duplicates cost no decompression
+
+A corrupt label or move file, a bucket with a broken index, or a creation that repeats the previous content must not break or inflate history.
+
+**Files:**
+- Modify: `crates/project/src/local_history.rs` (`impl Revision`, `record_state`, `labels`, `moves_locked`, `timeline_for_scopes`, `prune_before`, tests)
+
+**Interfaces:**
+- Produces: `fn Revision::stores(&self, digest: &str, bytes: &[u8]) -> io::Result<bool>` (private); `fn LocalHistory::tracked_sources(&self) -> io::Result<Vec<PathBuf>>` (private); `fn LocalHistory::expired_revisions(&self, source: &Path, cutoff: u128) -> io::Result<Vec<Revision>>` (private); `fn LocalHistory::read_indexed<T: Timestamped>(&self, directory: &str, extension: &str) -> io::Result<Vec<T>>` (private).
+
+- [ ] **Step 1: Write the failing tests**
+
+```rust
+    #[test]
+    fn creation_equal_to_the_previous_revision_is_not_written_twice() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let path = file("new.rs");
+        history.record(&path, b"let a = 1;\n", 10).unwrap();
+        history.record_created(&path, b"let a = 1;\n", 20).unwrap();
+        assert_eq!(contents(&history, &path), vec![b"let a = 1;\n".to_vec()]);
+    }
+
+    #[test]
+    fn corrupt_label_and_move_records_are_skipped() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let path = file("a");
+        history.record(&path, b"A", 1).unwrap();
+        history.put_label_at(&file("project"), "kept", 2).unwrap();
+        history.record_move_at(&file("old"), &path, 3).unwrap();
+        let zero_digest = "0".repeat(64);
+        for (folder, extension) in [(".labels", "label"), (".moves", "move")] {
+            fs::write(
+                history
+                    .root
+                    .join(folder)
+                    .join(format!("{:039}-{zero_digest}.{extension}", 4)),
+                b"not json",
+            )
+            .unwrap();
+        }
+        assert_eq!(history.labels(&file("project")).unwrap()[0].name, "kept");
+        assert_eq!(history.file_timeline(&path).unwrap().len(), 1);
+    }
+```
+
+Rename the existing test `rejects_tampered_source_index_and_path_traversal` to `skips_a_tampered_source_index_and_rejects_path_traversal` and change its assertions to:
+
+```rust
+        assert!(history.timeline(&file("src")).unwrap().is_empty());
+        assert_eq!(history.prune_before(2).unwrap(), 0);
+        assert!(history.record(&file("src/../outside"), b"bad", 2).is_err());
+```
+
+- [ ] **Step 2: Run the tests to verify they fail**
+
+Run: `STORAGE-TESTS`
+Expected: `creation_equal_to_the_previous_revision_is_not_written_twice` fails (two revisions), `corrupt_label_and_move_records_are_skipped` fails with a checksum error, `skips_a_tampered_source_index_and_rejects_path_traversal` fails with `InvalidData`.
+
+- [ ] **Step 3: Compare duplicates by checksum**
+
+Add to `impl Revision`:
+
+```rust
+    /// Compares the checksum stored in the file name, so a duplicate costs no decompression.
+    fn stores(&self, digest: &str, bytes: &[u8]) -> io::Result<bool> {
+        Ok(match &self.checksum {
+            Some(checksum) => checksum == digest,
+            None => &self.read()? == bytes,
+        })
+    }
+```
+
+In `record_state`, move the two lines that compute `bytes` and `digest` above `if let Some(previous) = revisions.last()` and turn the digest into a string:
+
+```rust
+        let bytes = contents.unwrap_or_default();
+        let digest = format!("{:x}", Sha256::digest(bytes));
+```
+
+Replace the `let duplicate = match contents { ... };` expression with:
+
+```rust
+            let duplicate = match contents {
+                Some(bytes) => !previous.deleted && previous.stores(&digest, bytes)?,
+                None => previous.deleted,
+            };
+```
+
+Delete the old `let bytes = contents.unwrap_or_default();` and `let digest = Sha256::digest(bytes);` lines further down and use the string digest in the file name: `directory.join(format!("{timestamp:039}-{digest}.{extension}{suffix}"))`.
+
+- [ ] **Step 4: Skip corrupt labels and moves**
+
+Replace `labels` and `moves_locked` with:
+
+```rust
+    pub fn labels(&self, scope: &Path) -> io::Result<Vec<HistoryLabel>> {
+        let _lock = self.lock()?;
+        let mut labels = Vec::new();
+        for label in self.read_indexed::<HistoryLabel>(".labels", ".label")? {
+            if scope.starts_with(&label.scope) || label.scope.starts_with(scope) {
+                labels.push(label);
+            }
+        }
+        labels.sort_unstable_by_key(|label| std::cmp::Reverse(label.timestamp_nanos));
+        Ok(labels)
+    }
+```
+
+```rust
+    fn moves_locked(&self) -> io::Result<Vec<HistoryMove>> {
+        let mut moves = self.read_indexed::<HistoryMove>(".moves", ".move")?;
+        moves.sort_unstable_by_key(|movement| std::cmp::Reverse(movement.timestamp_nanos));
+        Ok(moves)
+    }
+```
+
+Add at module level (after the `HistoryMove` definition):
+
+```rust
+trait Timestamped: serde::de::DeserializeOwned {
+    fn timestamp_nanos(&self) -> u128;
+}
+
+impl Timestamped for HistoryLabel {
+    fn timestamp_nanos(&self) -> u128 {
+        self.timestamp_nanos
+    }
+}
+
+impl Timestamped for HistoryMove {
+    fn timestamp_nanos(&self) -> u128 {
+        self.timestamp_nanos
+    }
+}
+```
+
+and to `impl LocalHistory`:
+
+```rust
+    /// Reads `<timestamp>-<digest>.<extension>` records. A corrupt or unreadable
+    /// record is logged and skipped: it must not hide the valid ones.
+    fn read_indexed<T: Timestamped>(
+        &self,
+        directory: &str,
+        extension: &str,
+    ) -> io::Result<Vec<T>> {
+        let entries = match fs::read_dir(self.root.join(directory)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut records = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            if !entry.file_type().is_ok_and(|file_type| file_type.is_file()) {
+                continue;
+            }
+            let Some(stem) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(extension))
+            else {
+                continue;
+            };
+            let Some((timestamp, digest)) = stem.split_once('-') else {
+                continue;
+            };
+            let record: io::Result<T> = (|| {
+                let bytes = fs::read(entry.path())?;
+                if format!("{:x}", Sha256::digest(&bytes)) != digest {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "history record checksum mismatch",
+                    ));
+                }
+                let record = serde_json::from_slice::<T>(&bytes).map_err(io::Error::other)?;
+                if timestamp.parse::<u128>().ok() != Some(record.timestamp_nanos()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "history record timestamp mismatch",
+                    ));
+                }
+                Ok(record)
+            })();
+            match record {
+                Ok(record) => records.push(record),
+                Err(error) => {
+                    log::error!("Local History skipped {}: {error}", entry.path().display());
+                }
+            }
+        }
+        Ok(records)
+    }
+```
+
+- [ ] **Step 5: Skip buckets with a broken index**
+
+Add to `impl LocalHistory`:
+
+```rust
+    /// Every tracked source path. A bucket whose index is missing, unreadable
+    /// or inconsistent is logged and skipped: one bad bucket must not hide the rest.
+    fn tracked_sources(&self) -> io::Result<Vec<PathBuf>> {
+        let mut sources = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let source = match fs::read_to_string(entry.path().join("source-path")) {
+                Ok(source) => PathBuf::from(source),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    log::error!("Local History skipped {}: {error}", entry.path().display());
+                    continue;
+                }
+            };
+            if !source.is_absolute()
+                || source
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                || self.directory_for(&source) != entry.path()
+            {
+                log::error!(
+                    "Local History skipped a bucket with an inconsistent source index: {}",
+                    entry.path().display()
+                );
+                continue;
+            }
+            sources.push(source);
+        }
+        Ok(sources)
+    }
+
+    /// Revisions older than the cutoff, except the latest one before it, which
+    /// stays as the per-file anchor.
+    fn expired_revisions(&self, source: &Path, cutoff: u128) -> io::Result<Vec<Revision>> {
+        let revisions = self.revisions(source)?;
+        let expired = revisions
+            .iter()
+            .take_while(|revision| revision.timestamp_nanos < cutoff)
+            .count();
+        Ok(revisions.into_iter().take(expired.saturating_sub(1)).collect())
+    }
+```
+
+Replace `timeline_for_scopes` with:
+
+```rust
+    pub fn timeline_for_scopes(&self, scopes: &[PathBuf]) -> io::Result<Vec<TimelineEntry>> {
+        let _lock = self.lock()?;
+        let mut timeline = Vec::new();
+        for source in self.tracked_sources()? {
+            if scopes.iter().any(|scope| source.starts_with(scope)) {
+                timeline.extend(self.revisions(&source)?.into_iter().map(|revision| {
+                    TimelineEntry {
+                        source: source.clone(),
+                        revision,
+                    }
+                }));
+            }
+        }
+        timeline.sort_unstable_by(|a, b| {
+            b.revision
+                .timestamp_nanos
+                .cmp(&a.revision.timestamp_nanos)
+                .then_with(|| a.source.cmp(&b.source))
+        });
+        Ok(timeline)
+    }
+```
+
+In `prune_before`, replace everything from `let mut removed = 0;` down to (not including) `let directory = self.root.join(".labels");` with:
+
+```rust
+        let mut removed = 0;
+        for source in self.tracked_sources()? {
+            let expired = self.expired_revisions(&source, cutoff)?;
+            for revision in &expired {
+                fs::remove_file(revision.path())?;
+                removed += 1;
+            }
+            if !expired.is_empty() {
+                Self::sync_directory(self.directory_for(&source))?;
+            }
+        }
+```
+
+The rest of `prune_before` (labels and moves) stays as it is.
+
+- [ ] **Step 6: Run the tests**
+
+Run: `STORAGE-TESTS`
+Expected: all pass.
+
+- [ ] **Step 7: Commit**
+
+```bash
+cargo fmt --all
+git add crates/project/src/local_history.rs
+git commit -m "fix(local-history): skip corrupt records and compare duplicates by checksum
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 3: Retention defaults to 30 days and can be previewed
+
+**Files:**
+- Modify: `crates/project/src/local_history.rs` (`retention_days`, new `count_before`, tests)
+
+**Interfaces:**
+- Produces: `pub const DEFAULT_RETENTION_DAYS: u32 = 30`; `pub fn LocalHistory::count_before(&self, cutoff: u128) -> io::Result<usize>`.
+
+- [ ] **Step 1: Write the failing tests**
+
+```rust
+    #[test]
+    fn retention_defaults_to_thirty_days_unless_configured() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        assert_eq!(history.retention_days().unwrap(), Some(DEFAULT_RETENTION_DAYS));
+        history.set_retention_days(None).unwrap();
+        assert_eq!(history.retention_days().unwrap(), None);
+        history.set_retention_days(Some(0)).unwrap();
+        assert_eq!(history.retention_days().unwrap(), Some(0));
+    }
+
+    #[test]
+    fn count_before_matches_what_prune_before_removes() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        for timestamp in [1, 2, 3] {
+            history
+                .record(&file("a"), format!("v{timestamp}").as_bytes(), timestamp)
+                .unwrap();
+        }
+        history.record(&file("b"), b"late", 10).unwrap();
+        assert_eq!(history.count_before(5).unwrap(), 2);
+        assert_eq!(history.prune_before(5).unwrap(), 2);
+        assert_eq!(history.count_before(5).unwrap(), 0);
+    }
+```
+
+- [ ] **Step 2: Run the tests to verify they fail**
+
+Run: `STORAGE-TESTS retention_defaults` and `STORAGE-TESTS count_before`
+Expected: compile errors (`DEFAULT_RETENTION_DAYS`, `count_before` do not exist).
+
+- [ ] **Step 3: Implement**
+
+Add next to `MAX_RECORDED_FILE_BYTES`:
+
+```rust
+/// Days of history kept while `.retention` does not exist yet.
+pub const DEFAULT_RETENTION_DAYS: u32 = 30;
+```
+
+In `retention_days`, change the `NotFound` arm to:
+
+```rust
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Ok(Some(DEFAULT_RETENTION_DAYS))
+            }
+```
+
+Add to `impl LocalHistory`, right after `prune_before`:
+
+```rust
+    /// What `prune_before` would remove, for a confirmation.
+    pub fn count_before(&self, cutoff: u128) -> io::Result<usize> {
+        let _lock = self.lock()?;
+        let mut expired = 0;
+        for source in self.tracked_sources()? {
+            expired += self.expired_revisions(&source, cutoff)?.len();
+        }
+        Ok(expired)
+    }
+```
+
+- [ ] **Step 4: Run the storage tests**
+
+Run: `STORAGE-TESTS`
+Expected: all pass. If an older test expected `None` from a fresh store, that expectation is wrong now: update it to `Some(DEFAULT_RETENTION_DAYS)`.
+
+- [ ] **Step 5: Commit**
+
+```bash
+cargo fmt --all
+git add crates/project/src/local_history.rs
+git commit -m "feat(local-history): keep thirty days by default and count what pruning removes
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 4: Capture runs on buffer events, and no test can reach the user's store
+
+`BufferStore` records history in `add_buffer` and on buffer events instead of through an observer installed inside `language::Buffer`. A test app context gets no writer unless a test injects one.
+
+**Files:**
+- Modify: `crates/project/src/buffer_store.rs` (`local`, `add_buffer`, `on_buffer_event`)
+- Modify: `crates/project/src/project.rs` (test-support constructor and tests at the end of `mod tests`)
+- Modify: `crates/project/src/local_history.rs` (test-only accessor)
+- Modify: `crates/language/src/buffer.rs`, `crates/language/src/language.rs` (remove the API)
+- Modify: `crates/project/Cargo.toml` (add `diffy`)
+
+**Interfaces:**
+- Consumes: `HistoryWriter::record`, `record_disk`, `record_disk_creation`, `record_disk_deletion` (Task 1).
+- Produces: `pub fn Project::test_with_local_history(root: &Path, history_root: PathBuf, cx: &mut AsyncApp) -> (Entity<Project>, LocalHistory, HistoryWriter)` under `#[cfg(any(test, feature = "test-support"))]`; `pub fn BufferStore::local_history(&self) -> Option<&HistoryWriter>` under the same attribute.
+
+- [ ] **Step 1: Write the failing capture tests**
+
+At the end of `mod tests` in `crates/project/src/project.rs`:
+
+```rust
+    fn recorded(history: &LocalHistory, path: &Path) -> Vec<String> {
+        history
+            .revisions(path)
+            .unwrap()
+            .iter()
+            .map(|revision| String::from_utf8(revision.read().unwrap()).unwrap())
+            .collect()
+    }
+
+    #[gpui::test]
+    async fn test_local_history_is_off_unless_a_test_injects_it(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        let root = PathBuf::from(if cfg!(windows) { "C:\\project" } else { "/project" });
+        fs.insert_tree(&root, serde_json::json!({ "main.rs": "fn main() {}\n" }))
+            .await;
+        let project = Project::test(fs, [root.as_path()], cx).await;
+        assert!(cx.update(|cx| {
+            project.read(cx).buffer_store().read(cx).local_history()
+        })
+        .is_none());
+    }
+
+    #[gpui::test]
+    async fn test_local_history_records_scanned_files_and_deletions(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "on disk\n").unwrap();
+        let (project, history, writer) = Project::test_with_local_history(
+            &root,
+            directory.path().join("history"),
+            cx,
+        )
+        .await;
+        assert!(cx.update(|cx| {
+            project.read(cx).buffer_store().read(cx).local_history()
+        })
+        .is_some());
+        writer.flush_all().await.unwrap();
+        assert_eq!(recorded(&history, &path), ["on disk\n"]);
+
+        std::fs::remove_file(&path).unwrap();
+        let (worktree, relative_path) =
+            cx.update(|cx| project.read(cx).find_worktree(&path, cx)).unwrap();
+        let refreshed = worktree.update(cx, |worktree, _| {
+            worktree
+                .as_local()
+                .unwrap()
+                .refresh_entries_for_paths(vec![relative_path.clone()])
+        });
+        refreshed.await;
+        writer.flush().await.unwrap();
+        assert!(history
+            .revisions(&path)
+            .unwrap()
+            .last()
+            .unwrap()
+            .is_deleted());
+    }
+
+    #[gpui::test]
+    async fn test_local_history_follows_buffer_events(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "initial\n").unwrap();
+        let (project, history, writer) = Project::test_with_local_history(
+            &root,
+            directory.path().join("history"),
+            cx,
+        )
+        .await;
+        let buffer = project
+            .update(cx, |project, cx| project.open_abs_path(path.clone(), cx))
+            .await
+            .unwrap();
+        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "edited ")], None, cx));
+        buffer.update(cx, |buffer, cx| {
+            buffer.finalize_last_transaction();
+            assert!(buffer.undo(cx).is_some());
+        });
+        buffer.update(cx, |buffer, cx| assert!(buffer.redo(cx).is_some()));
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
+        writer.flush_all().await.unwrap();
+        assert_eq!(
+            recorded(&history, &path),
+            ["initial\n", "edited initial\n", "initial\n", "edited initial\n"]
+        );
+    }
+```
+
+- [ ] **Step 2: Run the tests to verify they fail**
+
+Run: `PROJECT-TESTS test_local_history`
+Expected: compile errors (`test_with_local_history`, `local_history` do not exist).
+
+- [ ] **Step 3: Give `BufferStore` an injectable writer**
+
+In `crates/project/src/buffer_store.rs`, replace the start of `local` (everything up to and including the `Self {` that builds the store) with two functions:
+
+```rust
+    /// A test app context never reaches the user's store. A test that needs
+    /// history injects a writer with `set_local_history`.
+    pub fn local(worktree_store: Entity<WorktreeStore>, cx: &mut Context<Self>) -> Self {
+        let local_history = worktree_store
+            .read(cx)
+            .fs()
+            .filter(|fs| !fs.is_fake())
+            .filter(|_| !cx.is_test())
+            .and_then(|_| HistoryWriter::shared().log_err());
+        Self::local_with_history(worktree_store, local_history, cx)
+    }
+
+    fn local_with_history(
+        worktree_store: Entity<WorktreeStore>,
+        local_history: Option<HistoryWriter>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let history_quit_subscription = local_history.clone().map(|history| {
+            cx.on_app_quit(move |_, _| {
+                let history = history.clone();
+                async move {
+                    history.flush().await.log_err();
+                }
+            })
+        });
+        Self {
+            state: BufferStoreState::Local(LocalBufferStore {
+                local_history,
+                _history_quit_subscription: history_quit_subscription,
+                local_buffer_ids_by_entry_id: Default::default(),
+                worktree_store: worktree_store.clone(),
+                _subscription: cx.subscribe(&worktree_store, |this, _, event, cx| {
+                    if let WorktreeStoreEvent::WorktreeAdded(worktree) = event {
+                        let this = this.as_local_mut().unwrap();
+                        this.subscribe_to_worktree(worktree, cx);
+                    }
+                }),
+            }),
+            downstream_client: None,
+            opened_buffers: Default::default(),
+            path_to_buffer_id: Default::default(),
+            shared_buffers: Default::default(),
+            pending_buffer_shares: HashMap::default(),
+            next_buffer_share_id: 0,
+            loading_buffers: Default::default(),
+            non_searchable_buffers: Default::default(),
+            worktree_store,
+            project_search: Default::default(),
+        }
+    }
+```
+
+Add next to `record_local_history_move`:
+
+```rust
+    /// Test support: give a local store its own history writer.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_local_history(&mut self, history: Option<HistoryWriter>) {
+        if let BufferStoreState::Local(local) = &mut self.state {
+            local.local_history = history;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn local_history(&self) -> Option<&HistoryWriter> {
+        match &self.state {
+            BufferStoreState::Local(local) => local.local_history.as_ref(),
+            _ => None,
+        }
+    }
+```
+
+- [ ] **Step 4: Record from `add_buffer` and from buffer events**
+
+In `add_buffer`, replace the whole `if let BufferStoreState::Local(local) = &self.state && let Some(history) = local.local_history.clone() { buffer_entity.update(cx, move |buffer, cx| { ... }) }` block (the one that calls `set_revision_observer`) with:
+
+```rust
+        if let BufferStoreState::Local(local) = &self.state
+            && let Some(history) = &local.local_history
+        {
+            Self::record_local_history(&buffer_entity, history, cx);
+        }
+```
+
+In `on_buffer_event`, add before `match event {`:
+
+```rust
+        if matches!(
+            event,
+            BufferEvent::Edited { .. }
+                | BufferEvent::Saved
+                | BufferEvent::Reloaded
+                | BufferEvent::FileHandleChanged
+        ) && let BufferStoreState::Local(local) = &self.state
+            && let Some(history) = &local.local_history
+        {
+            Self::record_local_history(&buffer, history, cx);
+        }
+```
+
+Add to `impl BufferStore`:
+
+```rust
+    fn record_local_history(
+        buffer: &Entity<Buffer>,
+        history: &HistoryWriter,
+        cx: &mut Context<Self>,
+    ) {
+        buffer.update(cx, |buffer, cx| {
+            // Preview branches are not real edits to the underlying file.
+            if buffer.base_buffer().is_some() {
+                return;
+            }
+            let Some(file) = buffer.file() else {
+                return;
+            };
+            if file.is_private()
+                || matches!(
+                    file.disk_state(),
+                    DiskState::Deleted | DiskState::Historic { .. }
+                )
+            {
+                return;
+            }
+            if let Some(file) = file.as_local() {
+                history.record(file.abs_path(cx), buffer.text_snapshot());
+            }
+        });
+    }
+```
+
+The order matters: the record runs before the existing `match`, because the `Reloaded` arm returns early when there is no downstream client.
+
+- [ ] **Step 5: Add the test constructor**
+
+In `crates/project/src/project.rs`, right after `Project::example`:
+
+```rust
+    /// A project on the real filesystem whose Local History goes to
+    /// `history_root`, so a test never reaches the user's store.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn test_with_local_history(
+        root: &Path,
+        history_root: PathBuf,
+        cx: &mut AsyncApp,
+    ) -> (Entity<Project>, LocalHistory, HistoryWriter) {
+        let fs = RealFs::new(None, cx.background_executor().clone());
+        let history = LocalHistory::new(history_root);
+        let writer = HistoryWriter::new(history.clone()).expect("local history writer");
+        let project = cx.update(|cx| {
+            let languages = LanguageRegistry::test(cx.background_executor().clone());
+            let clock = Arc::new(clock::FakeSystemClock::new());
+            let http_client = http_client::FakeHttpClient::with_404_response();
+            let client = client::Client::new(clock, http_client.clone(), cx);
+            let user_store = cx.new(|cx| UserStore::new(client.clone(), cx));
+            let project = Project::local(
+                client,
+                cx.new(|_| ManagedResourceStore::default()),
+                user_store,
+                Arc::new(languages),
+                fs,
+                None,
+                LocalProjectFlags {
+                    init_worktree_trust: false,
+                    ..Default::default()
+                },
+                cx,
+            );
+            let buffer_store = project.read(cx).buffer_store().clone();
+            buffer_store.update(cx, |store, _| {
+                store.set_local_history(Some(writer.clone()))
+            });
+            project
+        });
+        let (worktree, _): (Entity<Worktree>, _) = project
+            .update(cx, |project, cx| project.find_or_create_worktree(root, true, cx))
+            .await
+            .unwrap();
+        worktree
+            .read_with(cx, |tree, _| tree.as_local().unwrap().scan_complete())
+            .await;
+        (project, history, writer)
+    }
+```
+
+Add `local_history::HistoryWriter` and `LocalHistory` to the existing `use crate::local_history::...` line of `project.rs`, and make sure the tests module can see `FakeFs` and `TestAppContext` (it already uses them in other tests; otherwise add `use gpui::TestAppContext;` and `use fs::FakeFs;` inside the tests module).
+
+- [ ] **Step 6: Remove the Local History API from `language`**
+
+In `crates/language/src/buffer.rs` delete: `type RevisionObserver`, the `revision_observer` field and its `None` initializer, `set_revision_observer`, `observe_revision`, the four `self.observe_revision(cx);` calls, and the test `test_revision_observer_captures_intermediate_edits`.
+
+In `crates/language/src/language.rs` delete `local_history_patch` with its doc comment.
+
+In `crates/project/src/local_history.rs`, in `history_patch`, replace `language::local_history_patch(old_text, new_text)` with `diffy::create_patch(old_text, new_text).to_string()`.
+
+In `crates/project/Cargo.toml` `[dependencies]` add `diffy.workspace = true` and run once without `--locked` so `Cargo.lock` is updated: `cargo check -p gpui_platform -p project --features gpui_platform/runtime_shaders`.
+
+- [ ] **Step 7: Run the tests**
+
+Run: `PROJECT-TESTS`
+Expected: `test result: ok.` with the three new tests passing. If `test_local_history_records_scanned_files_and_deletions` does not see the deletion, the worktree refresh did not emit `RemovedEntries`: look at how `crates/worktree` tests call `refresh_entries_for_paths` and match it.
+
+Run: `cargo test --locked -p gpui_platform -p language --features gpui_platform/runtime_shaders --lib`
+Expected: `test result: ok.` (one test fewer: the observer test is gone).
+
+- [ ] **Step 8: Commit**
+
+```bash
+cargo fmt --all
+git add crates/project crates/language Cargo.lock
+git commit -m "refactor(local-history): capture buffer events in the buffer store
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 5: The history window receives its store and writer
+
+Nothing in `HistoryView` may resolve the default store location: tests must be able to open the window on a temporary store.
+
+**Files:**
+- Modify: `crates/editor/src/local_history_view.rs` (`open_paths`, `HistoryView`, `new`, every method that used `LocalHistory::default_location()`, `LocalHistory::flush_pending()` or `LocalHistory::put_label`; the existing test)
+- Modify: `crates/project/src/local_history.rs` (remove the two static helpers)
+
+**Interfaces:**
+- Consumes: `HistoryWriter::new`, `flush`, `label`, `shared` (Task 1).
+- Produces: `HistoryView::new(scope: PathBuf, scopes: Vec<PathBuf>, file_scope: bool, history: LocalHistory, writer: Option<HistoryWriter>, project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self`; free helpers `async fn flush_history(writer: Option<HistoryWriter>) -> std::io::Result<()>` and `async fn put_history_label(writer: Option<HistoryWriter>, scope: PathBuf, name: String) -> std::io::Result<HistoryLabel>`; field `history: LocalHistory` (pub(crate) so the test module can read it).
+
+- [ ] **Step 1: Write the failing test**
+
+In `mod tests` of `local_history_view.rs`, change the constructor call of `test_local_history_diff_blocks_preserve_selectable_source_text` to pass a temporary store and no writer:
+
+```rust
+        let store = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(store.path().to_owned());
+        let view = cx.add_window(|window, cx| {
+            HistoryView::new(
+                path.clone(),
+                vec![path],
+                true,
+                history,
+                None,
+                project,
+                window,
+                cx,
+            )
+        });
+```
+
+- [ ] **Step 2: Run it to verify it fails**
+
+Run: `VIEW-TESTS`
+Expected: compile error (`HistoryView::new` takes 5 arguments).
+
+- [ ] **Step 3: Thread the store and writer through the view**
+
+Imports: add `HistoryWriter` to the `project::local_history::{...}` list.
+
+Add the two fields to `HistoryView` (first two fields):
+
+```rust
+    pub(crate) history: LocalHistory,
+    writer: Option<HistoryWriter>,
+```
+
+Change the signature of `new` to the one under Interfaces and initialize the fields with `history, writer`. Make `history` a plain private field after this task's test passes only if the later tests do not need it; later tasks read `view.history`, so keep it `pub(crate)`.
+
+In `open_paths`, before `cx.open_window(`, add:
+
+```rust
+    let history = LocalHistory::default_location();
+    let writer = HistoryWriter::shared().ok();
+```
+
+move both into the window closure and pass them to `HistoryView::new`.
+
+Add the two helpers above `impl HistoryView`:
+
+```rust
+async fn flush_history(writer: Option<HistoryWriter>) -> std::io::Result<()> {
+    match writer {
+        Some(writer) => writer.flush().await,
+        None => Ok(()),
+    }
+}
+
+async fn put_history_label(
+    writer: Option<HistoryWriter>,
+    scope: PathBuf,
+    name: String,
+) -> std::io::Result<HistoryLabel> {
+    writer
+        .ok_or_else(|| std::io::Error::other("Local History is unavailable"))?
+        .label(scope, name)
+        .await
+}
+```
+
+In each of `refresh`, `put_label`, `configure_retention`, `export`, `export_scope_patch`, `restore_scope` and `restore`:
+
+1. directly before `cx.spawn_in(window, async move |this, cx| {` add `let history = self.history.clone();` and, where the method calls `LocalHistory::flush_pending()` or `LocalHistory::put_label`, also `let writer = self.writer.clone();`;
+2. replace every `LocalHistory::default_location()` inside the method with `history.clone()`;
+3. replace every `LocalHistory::flush_pending().await?` with `flush_history(writer.clone()).await?`;
+4. replace `LocalHistory::put_label(recovery_scope, "Before Local History recovery".into()).await?` with `put_history_label(writer, recovery_scope, "Before Local History recovery".into()).await?`.
+
+Then remove `LocalHistory::flush_pending` and `LocalHistory::put_label` from `crates/project/src/local_history.rs`.
+
+- [ ] **Step 4: Run the tests**
+
+Run: `VIEW-TESTS` and `cargo check --locked -p gpui_platform -p editor -p project_panel --features gpui_platform/runtime_shaders`
+Expected: the test passes; the check ends without errors. `grep -n 'default_location\|flush_pending\|LocalHistory::put_label' crates/editor/src/local_history_view.rs` prints nothing.
+
+- [ ] **Step 5: Commit**
+
+```bash
+cargo fmt --all
+git add crates/editor/src/local_history_view.rs crates/project/src/local_history.rs
+git commit -m "refactor(local-history): give the history window its store and writer
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+---
+
+### Task 6: A deleted file can be restored; a missing file never leaves an empty revision
+
+Selecting a `(deleted)` revision shows the last contents before the deletion and allows restoring them. Restoring a missing file records its absence, not empty content. A fragment restore asks nothing.
+
+**Files:**
+- Modify: `crates/editor/src/local_history_view.rs` (`HistoryView`, `Preview`, `select`, `refresh`, `restore`, tests)
+
+**Interfaces:**
+- Produces: `Preview::historical_bytes: Option<Vec<u8>>` is the single source of "this selection can be restored"; field `notice: Option<String>` on `HistoryView` (a message shown once the next load finishes).
+
+- [ ] **Step 1: Add the test harness to `mod tests`**
+
+```rust
+    use gpui::{TestAppContext, VisualTestContext};
+    use project::{Project, local_history::HistoryWriter};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Harness {
+        directory: tempfile::TempDir,
+        history: LocalHistory,
+        writer: HistoryWriter,
+        project: Entity<Project>,
+        path: PathBuf,
+    }
+
+    fn now_nanos() -> u128 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    }
+
+    fn recorded(history: &LocalHistory, path: &Path) -> Vec<String> {
+        history
+            .revisions(path)
+            .unwrap()
+            .iter()
+            .filter(|revision| !revision.is_deleted())
+            .map(|revision| String::from_utf8(revision.read().unwrap()).unwrap())
+            .collect()
+    }
+
+    async fn harness(cx: &mut TestAppContext) -> Harness {
+        init_test(cx, |_| {});
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "current\n").unwrap();
+        let (project, history, writer) = Project::test_with_local_history(
+            &root,
+            directory.path().join("history"),
+            cx,
+        )
+        .await;
+        Harness {
+            directory,
+            history,
+            writer,
+            project,
+            path,
+        }
+    }
+
+    fn open_view(
+        harness: &Harness,
+        scope: PathBuf,
+        file_scope: bool,
+        cx: &mut TestAppContext,
+    ) -> (Entity<HistoryView>, &mut VisualTestContext) {
+        let history = harness.history.clone();
+        let writer = harness.writer.clone();
+        let project = harness.project.clone();
+        let scopes = vec![scope.clone()];
+        cx.add_window_view(move |window, cx| {
+            let mut view = HistoryView::new(
+                scope.clone(),
+                scopes,
+                file_scope,
+                history,
+                Some(writer),
+                project,
+                window,
+                cx,
+            );
+            view.refresh(window, cx);
+            view
+        })
+    }
+```
+
+- [ ] **Step 2: Write the failing tests**
+
+```rust
+    #[gpui::test]
+    async fn test_local_history_restore_saves_the_file_and_the_previous_contents(
+        cx: &mut TestAppContext,
+    ) {
+        let harness = harness(cx).await;
+        harness
+            .history
+            .record(&harness.path, b"before\n", now_nanos() - 10)
+            .unwrap();
+        let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        cx.executor().run_until_parked();
+        view.update(cx, |view, window, cx| view.select(1, window, cx));
+        cx.executor().run_until_parked();
+        view.update(cx, |view, window, cx| view.restore(None, window, cx));
+        cx.executor().run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Restore");
+        cx.executor().run_until_parked();
+        harness.writer.flush_all().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&harness.path).unwrap(), "before\n");
+        let recorded = recorded(&harness.history, &harness.path);
+        assert_eq!(recorded.last().unwrap(), "before\n");
+        assert!(recorded.contains(&"current\n".to_owned()));
+        assert!(view.read(cx).status.starts_with("Restored main.rs"));
+    }
+
+    #[gpui::test]
+    async fn test_local_history_restores_a_deleted_file(cx: &mut TestAppContext) {
+        let harness = harness(cx).await;
+        let base = now_nanos();
+        harness
+            .history
+            .record(&harness.path, b"last saved\n", base - 30)
+            .unwrap();
+        harness
+            .history
+            .record_deleted(&harness.path, base - 20)
+            .unwrap();
+        std::fs::remove_file(&harness.path).unwrap();
+        let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        cx.executor().run_until_parked();
+        assert_eq!(view.read(cx).selected, Some(0));
+        view.update(cx, |view, window, cx| view.restore(None, window, cx));
+        cx.executor().run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Restore");
+        cx.executor().run_until_parked();
+        harness.writer.flush_all().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&harness.path).unwrap(), "last saved\n");
+        let recorded = recorded(&harness.history, &harness.path);
+        assert_eq!(recorded.last().unwrap(), "last saved\n");
+        assert!(!recorded.contains(&String::new()));
+    }
+
+    #[gpui::test]
+    async fn test_local_history_fragment_restore_asks_nothing(cx: &mut TestAppContext) {
+        let harness = harness(cx).await;
+        harness
+            .history
+            .record(&harness.path, b"keep\nbefore\n", now_nanos() - 10)
+            .unwrap();
+        let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        cx.executor().run_until_parked();
+        view.update(cx, |view, window, cx| view.select(1, window, cx));
+        cx.executor().run_until_parked();
+        view.update(cx, |view, window, cx| view.restore(Some(0), window, cx));
+        cx.executor().run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        harness.writer.flush_all().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&harness.path).unwrap(), "keep\nbefore\n");
+    }
+```
+
+- [ ] **Step 3: Run the tests to verify they fail**
+
+Run: `VIEW-TESTS`
+Expected: the first test fails (the status does not start with "Restored"); the deleted-file test fails at `assert!(cx.has_pending_prompt())` because `restore` returns early for a deletion; the fragment test fails at `assert!(!cx.has_pending_prompt())` because a prompt is open.
+
+- [ ] **Step 4: Preview the contents before a deletion**
+
+In `select`, after `let source = if self.file_scope { self.scope.clone() } else { entry.source.clone() };` add:
+
+```rust
+        // A deletion has no contents of its own: offer the last recorded state before it.
+        let before_deletion = if entry.revision.is_deleted() {
+            self.entries[index + 1..]
+                .iter()
+                .find(|older| older.source == entry.source && !older.revision.is_deleted())
+                .map(|older| older.revision.clone())
+        } else {
+            None
+        };
+```
+
+Inside the spawned task, `historical_bytes` is read from the revision before the deletion:
+
+```rust
+                let contents = before_deletion.as_ref().unwrap_or(&entry.revision);
+                let historical_bytes = if contents.is_deleted() {
+                    None
+                } else {
+                    Some(contents.read()?)
+                };
+```
+
+In the completion closure, the `allow_restore` argument of `show_hunks` becomes `this.compare_to.is_none() && preview.historical_bytes.is_some()`.
+
+In `render`, `can_restore` becomes:
+
+```rust
+        let can_restore = !self.busy
+            && self.compare_to.is_none()
+            && self.preview.as_ref().is_some_and(|preview| preview.historical_bytes.is_some());
+```
+
+- [ ] **Step 5: Restore a missing file and ask nothing for a fragment**
+
+In `restore`, replace the guard
+
+```rust
+        if preview.entry.revision.is_deleted() || self.compare_to.is_some() {
+            return;
+        }
+```
+
+with
+
+```rust
+        if preview.historical_bytes.is_none() || self.compare_to.is_some() {
+            return;
+        }
+```
+
+Add above the `window.prompt(` call:
+
+```rust
+        let restored_name = source
+            .file_name()
+            .map_or_else(|| source.display().to_string(), |name| name.to_string_lossy().to_owned());
+        let restored_time = preview.entry.revision.timestamp_label();
+```
+
+and give the whole-file prompt its new title and body:
+
+```rust
+        let confirmation = window.prompt(
+            PromptLevel::Info,
+            &format!("Restore {restored_name} to {restored_time}?"),
+            Some("The current contents are saved as a revision first. Then the file is written to disk."),
+            &["Restore", "Cancel"],
+            cx,
+        );
+```
+
+The platform shows a prompt only once its future is polled, so a fragment restore skips the poll. At the top of the spawned task's `async { ... }` block replace `if confirmation.await != Ok(0) {` with:
+
+```rust
+                let confirmed = if fragment.is_some() {
+                    Ok(0)
+                } else {
+                    confirmation.await
+                };
+                if confirmed != Ok(0) {
+```
+
+If the fragment test still sees a pending prompt, the platform registers prompts eagerly: build the prompt inside `cx.spawn_in` only for whole-file restores instead.
+
+In the background task that writes the checkpoints, replace
+
+```rust
+                    if let Some(bytes) = &disk {
+                        history.checkpoint(&source, bytes)?;
+                    }
+                    history.checkpoint(&source, current_bytes.as_bytes())?;
+```
+
+with
+
+```rust
+                    match &disk {
+                        Some(bytes) => {
+                            history.checkpoint(&source, bytes)?;
+                            history.checkpoint(&source, current_bytes.as_bytes())?;
+                        }
+                        None => {
+                            if !current_bytes.is_empty() {
+                                history.checkpoint(&source, current_bytes.as_bytes())?;
+                            }
+                            history.checkpoint_absent(&source)?;
+                        }
+                    }
+```
+
+- [ ] **Step 6: Say what was restored**
+
+Add the field `notice: Option<String>` to `HistoryView`, initialized with `None`. It is a message shown once the next load finishes.
+
+In `restore`'s completion closure:
+
+```rust
+                match result {
+                    Ok(true) => {
+                        this.notice = Some(format!(
+                            "Restored {restored_name} to {restored_time}; the previous contents are saved as a revision"
+                        ));
+                        this.refresh(window, cx);
+                    }
+                    Ok(false) => this.status = "Restore canceled".into(),
+                    Err(error) => this.status = format!("Recovery did not complete: {error}"),
+                }
+```
+
+In `refresh`'s completion closure, the empty case shows the notice:
+
+```rust
+                        if !this.entries.is_empty() {
+                            this.select(0, window, cx);
+                        } else if let Some(notice) = this.notice.take() {
+                            this.status = notice;
+                        }
+```
+
+In `select`'s completion closure, replace the status assignment with:
+
+```rust
+                        this.status = this.notice.take().unwrap_or_else(|| {
+                            format!(
+                                "{} changes · {}",
+                                preview.hunks.len(),
+                                preview.entry.source.display()
+                            )
+                        });
+```
+
+- [ ] **Step 7: Run the tests**
+
+Run: `VIEW-TESTS`
+Expected: the three new tests pass and the older test still passes. If `test_local_history_restores_a_deleted_file` cannot open a buffer, check that the call goes through `project.open_buffer`: the buffer store opens a missing local file as a buffer whose disk state is `Deleted`.
+
+- [ ] **Step 8: Commit**
+
+```bash
+cargo fmt --all
+git add crates/editor/src/local_history_view.rs
+git commit -m "feat(local-history): restore deleted files without recording empty revisions
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 7: Folder recovery keeps what it cannot prepare and defaults to the safe answer
+
+A folder recovery that meets one path it cannot handle restores the others and says what it kept. Its confirmation names the scope and the time, lists the files that would go to the Trash, and puts the safe answer first.
+
+**Files:**
+- Modify: `crates/editor/src/local_history_view.rs` (`restore_scope`, new `RecoveryOutcome`, `RecoveryPrompt`, `count`, `listed`, `recovery_prompt`, tests)
+- Modify: `crates/project/src/local_history.rs` (`timestamp_label` becomes public until Task 8 replaces its use)
+
+**Interfaces:**
+- Produces: `struct RecoveryOutcome { restored: usize, trashed: usize, unknown: usize, kept: Vec<String> }`; `struct RecoveryPrompt { title: String, detail: String, buttons: Vec<String> }`; `fn recovery_prompt(scope: &Path, time: &str, targets: usize, removals: &[PathBuf], unknown: usize, kept: &[String]) -> RecoveryPrompt`; `fn count(count: usize, singular: &str, plural: &str) -> String`; `pub fn project::local_history::timestamp_label(timestamp: u128) -> String`.
+
+- [ ] **Step 1: Write the failing tests**
+
+```rust
+    #[gpui::test]
+    async fn test_local_history_folder_recovery_keeps_a_path_it_cannot_prepare(
+        cx: &mut TestAppContext,
+    ) {
+        let harness = harness(cx).await;
+        let root = harness.path.parent().unwrap().to_path_buf();
+        let second = root.join("second.rs");
+        std::fs::write(&second, b"second now\n").unwrap();
+        let base = now_nanos();
+        harness
+            .history
+            .record(&harness.path, b"before\n", base - 30)
+            .unwrap();
+        harness
+            .history
+            .record(&second, b"second before\n", base - 30)
+            .unwrap();
+        // A directory now sits where a recorded file used to be.
+        std::fs::remove_file(&second).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let (view, cx) = open_view(&harness, root, false, cx);
+        cx.executor().run_until_parked();
+        view.update(cx, |view, window, cx| view.restore_scope(window, cx));
+        cx.executor().run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Recover contents only");
+        cx.executor().run_until_parked();
+        harness.writer.flush_all().await.unwrap();
+        assert!(second.is_dir());
+        assert!(view.read(cx).status.contains("1 file could not be prepared"));
+    }
+
+    #[gpui::test]
+    async fn test_local_history_folder_recovery_can_be_canceled(cx: &mut TestAppContext) {
+        let harness = harness(cx).await;
+        let root = harness.path.parent().unwrap().to_path_buf();
+        harness
+            .history
+            .record(&harness.path, b"before\n", now_nanos() - 10)
+            .unwrap();
+        let (view, cx) = open_view(&harness, root, false, cx);
+        cx.executor().run_until_parked();
+        view.update(cx, |view, window, cx| view.restore_scope(window, cx));
+        cx.executor().run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.executor().run_until_parked();
+        assert_eq!(view.read(cx).status, "Recovery canceled");
+        assert_eq!(std::fs::read_to_string(&harness.path).unwrap(), "current\n");
+    }
+
+    #[test]
+    fn test_recovery_prompt_offers_the_safe_answer_first() {
+        let prompt = recovery_prompt(
+            Path::new("/project"),
+            "Today at 2:22 PM",
+            3,
+            &[PathBuf::from("/project/new.rs")],
+            1,
+            &["/project/odd: not a regular file".to_owned()],
+        );
+        assert_eq!(prompt.title, "Restore /project to Today at 2:22 PM?");
+        assert_eq!(
+            prompt.buttons,
+            [
+                "Recover contents only",
+                "Recover and move 1 newer files to Trash",
+                "Cancel"
+            ]
+        );
+        assert!(prompt.detail.contains("/project/new.rs"));
+        assert!(prompt.detail.contains("/project/odd"));
+        let prompt = recovery_prompt(Path::new("/project"), "Today at 2:22 PM", 3, &[], 0, &[]);
+        assert_eq!(prompt.buttons, ["Recover contents only", "Cancel"]);
+    }
+```
+
+- [ ] **Step 2: Run the tests to verify they fail**
+
+Run: `VIEW-TESTS`
+Expected: the folder test fails because the recovery aborts with "Recovery did not complete"; the prompt test does not compile.
+
+- [ ] **Step 3: Add the outcome and prompt types**
+
+Add above `impl HistoryView`:
+
+```rust
+struct RecoveryOutcome {
+    restored: usize,
+    trashed: usize,
+    unknown: usize,
+    /// Paths that could not be prepared, each with the reason.
+    kept: Vec<String>,
+}
+
+struct RecoveryPrompt {
+    title: String,
+    detail: String,
+    /// The safe answer is first, so it is the default for Enter.
+    buttons: Vec<String>,
+}
+
+/// "1 file" or "3 files".
+fn count(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
+
+fn listed(items: &[impl std::fmt::Display]) -> String {
+    let mut shown: Vec<String> = items.iter().take(15).map(|item| item.to_string()).collect();
+    if items.len() > 15 {
+        shown.push(format!("… and {} more", items.len() - 15));
+    }
+    shown.join(", ")
+}
+
+fn recovery_prompt(
+    scope: &Path,
+    time: &str,
+    targets: usize,
+    removals: &[PathBuf],
+    unknown: usize,
+    kept: &[String],
+) -> RecoveryPrompt {
+    let mut detail = format!(
+        "{} will be restored. {} with no recorded history at that point will be kept.",
+        count(targets, "file", "files"),
+        count(unknown, "path", "paths")
+    );
+    if !removals.is_empty() {
+        detail.push_str(&format!(
+            " These did not exist at that point: {}.",
+            listed(removals)
+        ));
+    }
+    if !kept.is_empty() {
+        detail.push_str(&format!(
+            " These cannot be prepared and will be kept: {}.",
+            listed(kept)
+        ));
+    }
+    let mut buttons = vec!["Recover contents only".to_owned()];
+    if !removals.is_empty() {
+        buttons.push(format!(
+            "Recover and move {} newer files to Trash",
+            removals.len()
+        ));
+    }
+    buttons.push("Cancel".to_owned());
+    RecoveryPrompt {
+        title: format!("Restore {} to {time}?", scope.display()),
+        detail,
+        buttons,
+    }
+}
+```
+
+In `crates/project/src/local_history.rs` change `fn timestamp_label(timestamp: u128) -> String` to `pub fn timestamp_label(timestamp: u128) -> String`.
+
+- [ ] **Step 4: Prepare each file on its own**
+
+In `restore_scope`:
+
+1. The planning task collects the kept paths. Replace the loop that builds `removals` and the `let targets = plan.restore.into_iter().map(...).collect::<anyhow::Result<Vec<_>>>()?;` with:
+
+```rust
+                    let mut removals = Vec::new();
+                    let mut kept = Vec::new();
+                    for source in plan.remove {
+                        match read_live_file(&source) {
+                            Ok(Some(_)) => removals.push(source),
+                            Ok(None) => {}
+                            Err(error) => kept.push(format!("{}: {error}", source.display())),
+                        }
+                    }
+                    let mut targets = Vec::new();
+                    for (source, revision) in plan.restore {
+                        let contents = revision
+                            .read()
+                            .and_then(|bytes| {
+                                String::from_utf8(bytes)
+                                    .map_err(|_| std::io::Error::other("not UTF-8 text"))
+                            })
+                            .map_err(|error| format!("{}: {error}", source.display()));
+                        match contents {
+                            Ok(mut historical) => {
+                                text::LineEnding::normalize(&mut historical);
+                                targets.push((source, historical));
+                            }
+                            Err(reason) => kept.push(reason),
+                        }
+                    }
+                    Ok::<_, anyhow::Error>((
+                        targets,
+                        removals,
+                        plan.unknown.len(),
+                        kept,
+                    ))
+```
+
+2. Destructure it as `let (targets, removals, unknown_count, mut kept) = cx.background_spawn(async move { ... }).await?;`.
+
+3. Replace `return Ok::<_, anyhow::Error>(Some((0, 0, unknown_count)));` (both occurrences) with:
+
+```rust
+                    return Ok(Some(RecoveryOutcome {
+                        restored: 0,
+                        trashed: 0,
+                        unknown: unknown_count,
+                        kept,
+                    }));
+```
+
+and the final `Ok(Some((restored, trashed, unknown_count)))` with:
+
+```rust
+                Ok(Some(RecoveryOutcome {
+                    restored,
+                    trashed,
+                    unknown: unknown_count,
+                    kept,
+                }))
+```
+
+4. The loop that prepares the restored files keeps a file it cannot handle instead of aborting:
+
+```rust
+                for (source, historical) in targets {
+                    let prepared_file = async {
+                        let (project_path, worktree_root) =
+                            recovery_path(&project, &source, cx)?;
+                        let disk = cx
+                            .background_spawn({
+                                let source = source.clone();
+                                let root = worktree_root.clone();
+                                async move {
+                                    validate_recovery_target(&root, &source)?;
+                                    read_live_file(&source)
+                                }
+                            })
+                            .await?;
+                        let buffer = project
+                            .update(cx, |project, cx| project.open_buffer(project_path, cx))
+                            .await?;
+                        let (version, current, writable) = buffer.read_with(cx, |buffer, _| {
+                            (
+                                buffer.version(),
+                                buffer.text(),
+                                buffer.capability() == Capability::ReadWrite,
+                            )
+                        });
+                        anyhow::ensure!(writable, "the file is read-only");
+                        Ok::<_, anyhow::Error>(PreparedFile {
+                            source: source.clone(),
+                            worktree_root,
+                            buffer,
+                            version,
+                            current,
+                            disk,
+                            historical,
+                        })
+                    }
+                    .await;
+                    match prepared_file {
+                        Ok(file) => {
+                            let disk_matches = file
+                                .disk
+                                .as_ref()
+                                .and_then(|bytes| String::from_utf8(bytes.clone()).ok())
+                                .is_some_and(|mut disk_text| {
+                                    text::LineEnding::normalize(&mut disk_text);
+                                    disk_text == file.historical
+                                });
+                            if file.current != file.historical || !disk_matches {
+                                prepared.push(file);
+                            }
+                        }
+                        Err(error) => kept.push(format!("{}: {error}", source.display())),
+                    }
+                }
+```
+
+5. The loop under `if remove_newer` does the same:
+
+```rust
+                    for source in removals {
+                        let prepared_removal = async {
+                            let (project_path, worktree_root) =
+                                recovery_path(&project, &source, cx)?;
+                            let disk = cx
+                                .background_spawn({
+                                    let source = source.clone();
+                                    let root = worktree_root.clone();
+                                    async move {
+                                        validate_recovery_target(&root, &source)?;
+                                        read_live_file(&source)
+                                    }
+                                })
+                                .await?;
+                            anyhow::ensure!(disk.is_some(), "the file is no longer on disk");
+                            let buffer = project.read_with(cx, |project, cx| {
+                                anyhow::ensure!(
+                                    project
+                                        .entry_for_path(&project_path, cx)
+                                        .is_some_and(|entry| entry.is_file()),
+                                    "not a tracked project file"
+                                );
+                                Ok::<_, anyhow::Error>(project.get_open_buffer(&project_path, cx))
+                            })?;
+                            let buffer = buffer
+                                .map(|buffer| {
+                                    let version = buffer.read_with(cx, |buffer, _| {
+                                        // Trashing a dirty buffer can leave a conflicting editor open.
+                                        anyhow::ensure!(
+                                            !buffer.is_dirty()
+                                                && buffer.capability() == Capability::ReadWrite,
+                                            "save or close the file first"
+                                        );
+                                        Ok::<_, anyhow::Error>(buffer.version())
+                                    })?;
+                                    Ok::<_, anyhow::Error>((buffer, version))
+                                })
+                                .transpose()?;
+                            Ok::<_, anyhow::Error>(PreparedRemoval {
+                                source: source.clone(),
+                                worktree_root,
+                                project_path,
+                                disk: disk.unwrap_or_default(),
+                                buffer,
+                            })
+                        }
+                        .await;
+                        match prepared_removal {
+                            Ok(file) => prepared_removals.push(file),
+                            Err(error) => kept.push(format!("{}: {error}", source.display())),
+                        }
+                    }
+```
+
+- [ ] **Step 5: Ask with the safe answer first**
+
+Replace everything from `let removal_list = removals.iter().take(15)...` through `if answer != 0 && (removals.is_empty() || answer != 1) { return Ok(None); }` with:
+
+```rust
+                let prompt = recovery_prompt(
+                    &recovery_scope,
+                    &project::local_history::timestamp_label(timestamp),
+                    targets.len(),
+                    &removals,
+                    unknown_count,
+                    &kept,
+                );
+                let confirm = cx.prompt(
+                    PromptLevel::Info,
+                    &prompt.title,
+                    Some(&prompt.detail),
+                    &prompt.buttons.iter().map(String::as_str).collect::<Vec<_>>(),
+                );
+                let answer = confirm.await.unwrap_or(usize::MAX);
+                // Answer 1 moves newer files to the Trash; it exists only when there are some.
+                let remove_newer = !removals.is_empty() && answer == 1;
+                if answer != 0 && !remove_newer {
+                    return Ok(None);
+                }
+```
+
+- [ ] **Step 6: Report the outcome**
+
+In the completion closure of `restore_scope`:
+
+```rust
+                this.status = match result {
+                    Ok(Some(outcome)) => format!(
+                        "Recovered {} files, moved {} to Trash; kept {} paths with unknown history{}",
+                        outcome.restored,
+                        outcome.trashed,
+                        outcome.unknown,
+                        if outcome.kept.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "; {} could not be prepared and {} kept: {}",
+                                count(outcome.kept.len(), "file", "files"),
+                                if outcome.kept.len() == 1 { "was" } else { "were" },
+                                outcome.kept.join(", ")
+                            )
+                        }
+                    ),
+                    Ok(None) => "Recovery canceled".into(),
+                    Err(error) => format!("Recovery did not complete: {error}"),
+                };
+```
+
+- [ ] **Step 7: Run the tests**
+
+Run: `VIEW-TESTS`
+Expected: both new tests pass; all earlier tests still pass.
+
+- [ ] **Step 8: Commit**
+
+```bash
+cargo fmt --all
+git add crates/editor/src/local_history_view.rs crates/project/src/local_history.rs
+git commit -m "fix(local-history): keep unprepared paths in folder recovery and offer the safe answer first
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 8: Revision times are local and rows fit one line
+
+**Files:**
+- Modify: `crates/editor/Cargo.toml`, `Cargo.lock` (add `time`, `time_format`)
+- Modify: `crates/editor/src/local_history_view.rs` (`time_label`, `revision_label`, `render_timeline_rows`, every `timestamp_label()` call)
+- Modify: `crates/project/src/local_history.rs` (remove `timestamp_label`)
+
+**Interfaces:**
+- Produces: `fn time_label(timestamp_nanos: u128) -> String`; `fn revision_label(revision: &Revision, relative: Option<&std::ffi::OsStr>) -> String`.
+
+- [ ] **Step 1: Write the failing tests**
+
+```rust
+    #[test]
+    fn test_local_history_time_label_is_local_and_short() {
+        let now = now_nanos();
+        assert!(time_label(now).starts_with("Today at "));
+        assert!(time_label(now - 86_400 * 10u128.pow(9)).starts_with("Yesterday at "));
+        assert!(!time_label(now).contains("+00:00"));
+        assert_eq!(time_label(u128::MAX), u128::MAX.to_string());
+    }
+
+    #[test]
+    fn test_local_history_row_shows_the_path_relative_to_the_scope() {
+        let harness_store = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(harness_store.path().to_owned());
+        let path = PathBuf::from(if cfg!(windows) { "C:\\src\\a\\mod.rs" } else { "/src/a/mod.rs" });
+        history.record(&path, b"mod;\n", now_nanos()).unwrap();
+        let revision = history.revisions(&path).unwrap().remove(0);
+        let row = revision_label(&revision, Some(std::ffi::OsStr::new("a/mod.rs")));
+        assert!(row.ends_with(" · a/mod.rs"));
+        assert!(!revision_label(&revision, None).contains(" · "));
+    }
+```
+
+- [ ] **Step 2: Run the tests to verify they fail**
+
+Run: `VIEW-TESTS test_local_history_time_label test_local_history_row_shows`
+Expected: compile errors (`time_label`, `revision_label` do not exist).
+
+- [ ] **Step 3: Add the dependencies and the two functions**
+
+In `crates/editor/Cargo.toml` `[dependencies]` add:
+
+```toml
+time = { workspace = true }
+time_format = { workspace = true }
+```
+
+Run once without `--locked` so `Cargo.lock` is updated: `cargo check -p gpui_platform -p editor --features gpui_platform/runtime_shaders`.
+
+Add `Revision` to the `project::local_history::{...}` imports and add above `impl HistoryView`:
+
+```rust
+/// Local time the way the rest of Zed shows dates: "Today at …", "Yesterday at …", then date and time.
+fn time_label(timestamp_nanos: u128) -> String {
+    i128::try_from(timestamp_nanos)
+        .ok()
+        .and_then(|timestamp| time::OffsetDateTime::from_unix_timestamp_nanos(timestamp).ok())
+        .map(|timestamp| {
+            time_format::format_localized_timestamp(
+                timestamp,
+                time::OffsetDateTime::now_utc(),
+                time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC),
+                time_format::TimestampFormat::EnhancedAbsolute,
+            )
+        })
+        .unwrap_or_else(|| timestamp_nanos.to_string())
+}
+
+/// `time · path · marker`; the path is left out for a window about a single file.
+fn revision_label(revision: &Revision, relative: Option<&std::ffi::OsStr>) -> String {
+    let marker = if revision.is_deleted() {
+        " (deleted)"
+    } else if revision.is_created() {
+        " (created)"
+    } else {
+        ""
+    };
+    let time = time_label(revision.timestamp_nanos);
+    match relative {
+        Some(relative) => format!("{time} · {}{marker}", relative.to_string_lossy()),
+        None => format!("{time}{marker}"),
+    }
+}
+```
+
+- [ ] **Step 4: Use them**
+
+In `render_timeline_rows`:
+
+1. Label row: height `gpui::px(28.)`, padding `.px_2().py_1()` instead of `.p_1()`, and a single child:
+
+```rust
+                        .child(
+                            Label::new(format!(
+                                "{} · Label: {}",
+                                time_label(timestamp),
+                                label.name
+                            ))
+                            .truncate(),
+                        )
+```
+
+2. Revision row: same height and padding, and:
+
+```rust
+                    let entry = &self.entries[index];
+                    let relative = if self.file_scope {
+                        None
+                    } else {
+                        entry
+                            .source
+                            .strip_prefix(&self.scope)
+                            .ok()
+                            .filter(|path| !path.as_os_str().is_empty())
+                            .map(|path| path.as_os_str())
+                    };
+```
+
+with the single child `Label::new(revision_label(&entry.revision, relative)).truncate()`.
+
+Everywhere else in the file replace `entry.revision.timestamp_label()` and `preview.entry.revision.timestamp_label()` with `time_label(entry.revision.timestamp_nanos)` / `time_label(preview.entry.revision.timestamp_nanos)`, and `project::local_history::timestamp_label(timestamp)` in `restore_scope` with `time_label(timestamp)`.
+
+In `crates/project/src/local_history.rs` delete `HistoryLabel::timestamp_label`, `Revision::timestamp_label`, the free `fn timestamp_label`, and the `time` import if nothing else in the file uses it (the compiler reports an unused import).
+
+- [ ] **Step 5: Run the tests**
+
+Run: `VIEW-TESTS` and `STORAGE-TESTS`
+Expected: all pass.
+
+- [ ] **Step 6: Commit**
+
+```bash
+cargo fmt --all
+git add crates/editor/Cargo.toml crates/editor/src/local_history_view.rs crates/project/src/local_history.rs Cargo.lock
+git commit -m "feat(local-history): show local times and one-line revision rows
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 9: The window can be driven from the keyboard
+
+The revision list has focus when the window opens; up and down move the selection, PageUp and PageDown jump, Enter runs the focused field's action or restores, Esc closes the window. A selection change is not blocked by a preview that is still loading.
+
+**Files:**
+- Modify: `crates/editor/src/local_history_view.rs` (`HistoryView`, `new`, `select`, `render`, new `impl Focusable`)
+
+**Interfaces:**
+- Produces: `impl Focusable for HistoryView`; fields `focus_handle: FocusHandle`, `timeline_scroll: UniformListScrollHandle`, `selection_load: u64`; methods `select_adjacent(step: isize, window, cx)`, `select_edge(first: bool, window, cx)`, `confirm(window, cx)`.
+
+- [ ] **Step 1: Write the failing tests**
+
+```rust
+    #[gpui::test]
+    async fn test_local_history_selection_moves_while_a_preview_loads(cx: &mut TestAppContext) {
+        let harness = harness(cx).await;
+        let base = now_nanos();
+        harness.history.record(&harness.path, b"one\n", base - 30).unwrap();
+        harness.history.record(&harness.path, b"two\n", base - 20).unwrap();
+        let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        cx.executor().run_until_parked();
+        view.update(cx, |view, window, cx| {
+            view.select(1, window, cx);
+            view.select(2, window, cx);
+        });
+        cx.executor().run_until_parked();
+        let view = view.read(cx);
+        assert_eq!(view.selected, Some(2));
+        assert_eq!(view.preview.as_ref().unwrap().historical, "one\n");
+    }
+
+    #[gpui::test]
+    async fn test_local_history_keyboard_moves_the_selection_and_closes(cx: &mut TestAppContext) {
+        let harness = harness(cx).await;
+        let base = now_nanos();
+        harness.history.record(&harness.path, b"one\n", base - 20).unwrap();
+        harness.history.record(&harness.path, b"two\n", base - 10).unwrap();
+        let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        cx.executor().run_until_parked();
+        assert_eq!(view.read(cx).selected, Some(0));
+        cx.simulate_keystrokes("down");
+        assert_eq!(view.read(cx).selected, Some(1));
+        cx.simulate_keystrokes("pagedown");
+        assert_eq!(view.read(cx).selected, Some(2));
+        cx.simulate_keystrokes("pageup");
+        assert_eq!(view.read(cx).selected, Some(0));
+        let weak = view.downgrade();
+        cx.simulate_keystrokes("escape");
+        cx.executor().run_until_parked();
+        assert!(weak.upgrade().is_none());
+    }
+```
+
+- [ ] **Step 2: Run the tests to verify they fail**
+
+Run: `VIEW-TESTS`
+Expected: the first test fails with `selected == Some(1)` (the second `select` was ignored while busy); the second fails at `simulate_keystrokes("down")` (nothing handles the key) or at `selected == Some(1)`.
+
+- [ ] **Step 3: Track the latest selection**
+
+Add the fields (`focus_handle: cx.focus_handle()`, `timeline_scroll: UniformListScrollHandle::new()`, `selection_load: 0` in `new`) and add:
+
+```rust
+impl Focusable for HistoryView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+```
+
+GPUI focuses the root view of a new window when it implements `Focusable`.
+
+In `select`: delete `self.busy = true;` and the `this.busy = false;` line in the completion closure, and add a counter so a load that was superseded is discarded:
+
+```rust
+        self.selection_load += 1;
+        let load = self.selection_load;
+```
+
+before `cx.spawn_in(window, async move |this, cx| {`, and at the top of the completion closure:
+
+```rust
+                if this.selection_load != load {
+                    return;
+                }
+```
+
+Scroll the list to the new selection, right after `self.selected = Some(index);`:
+
+```rust
+        if let Some(row) = self
+            .rows
+            .iter()
+            .position(|row| matches!(row, TimelineRow::Revision(index)))
+        {
+            self.timeline_scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        }
+```
+
+Extend the `gpui` imports with `FocusHandle, Focusable, ScrollStrategy, UniformListScrollHandle`.
+
+- [ ] **Step 4: Handle the keys**
+
+Add to `impl HistoryView`:
+
+```rust
+    fn select_adjacent(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let last = self.entries.len() - 1;
+        let current = self.selected.unwrap_or(0);
+        let next = if step < 0 {
+            current.saturating_sub(step.unsigned_abs())
+        } else {
+            current.saturating_add(step as usize)
+        };
+        self.select(next.min(last), window, cx);
+    }
+
+    fn select_edge(&mut self, first: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let index = if first {
+            0
+        } else {
+            self.entries.len() - 1
+        };
+        self.select(index, window, cx);
+    }
+
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_input.read(cx).focus_handle(cx).is_focused(window) {
+            self.refresh(window, cx);
+        } else if self.label_input.read(cx).focus_handle(cx).is_focused(window) {
+            self.put_label(window, cx);
+        } else {
+            self.restore(None, window, cx);
+        }
+    }
+```
+
+In `render`, extend the root element. `v_flex()` becomes:
+
+```rust
+        v_flex()
+            .key_context("LocalHistory")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
+                this.select_adjacent(1, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
+                this.select_adjacent(-1, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &menu::SelectFirst, window, cx| {
+                this.select_edge(true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &menu::SelectLast, window, cx| {
+                this.select_edge(false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
+                this.confirm(window, cx)
+            }))
+            .on_action(cx.listener(|_, _: &menu::Cancel, window, _| window.remove_window()))
+            .size_full()
+            .bg(background)
+```
+
+`menu` comes from `ui::prelude::*`, which the file already imports. The global keymap binds up, down, pageup, pagedown, enter and escape to these actions, so no keymap file changes.
+
+Give the timeline list a scroll handle: `uniform_list(...).track_scroll(self.timeline_scroll.clone())` before `.flex_1()`.
+
+- [ ] **Step 5: Run the tests**
+
+Run: `VIEW-TESTS`
+Expected: both new tests pass; earlier tests still pass. If `simulate_keystrokes("down")` does nothing, the root element is not on the focus path: check that `track_focus(&self.focus_handle)` is on the root `v_flex` and that `Focusable` is implemented.
+
+- [ ] **Step 6: Commit**
+
+```bash
+cargo fmt --all
+git add crates/editor/src/local_history_view.rs
+git commit -m "feat(local-history): drive the history window from the keyboard
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 10: Refresh keeps what the user typed; states, retention and names are clear
+
+**Files:**
+- Modify: `crates/editor/src/local_history_view.rs` (`HistoryView`, `refresh`, `configure_retention`, `render`, every place that sets an error status, new `empty_state_text`, tests)
+
+**Interfaces:**
+- Produces: `fn empty_state_text(file_scope: bool, query: &str) -> String`; fields `retention_loaded: bool`, `status_error: bool`, `above_cap: bool`; methods `set_status(status: impl Into<String>)` and `set_error(status: String)`.
+
+- [ ] **Step 1: Write the failing tests**
+
+```rust
+    #[test]
+    fn test_local_history_empty_state_text() {
+        assert_eq!(empty_state_text(true, ""), "No history for this file yet");
+        assert_eq!(empty_state_text(false, ""), "No history recorded yet");
+        assert_eq!(empty_state_text(true, "fn main"), "No revision contains “fn main”");
+    }
+
+    #[gpui::test]
+    async fn test_local_history_refresh_keeps_the_selection_and_the_retention_text(
+        cx: &mut TestAppContext,
+    ) {
+        let harness = harness(cx).await;
+        let base = now_nanos();
+        harness.history.record(&harness.path, b"one\n", base - 30).unwrap();
+        harness.history.record(&harness.path, b"two\n", base - 20).unwrap();
+        let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        cx.executor().run_until_parked();
+        assert_eq!(view.read(cx).retention_input.read(cx).text(cx), "30");
+        view.update(cx, |view, window, cx| {
+            view.retention_input
+                .update(cx, |editor, cx| editor.set_text("77", window, cx));
+            view.select(1, window, cx);
+        });
+        cx.executor().run_until_parked();
+        view.update(cx, |view, window, cx| view.refresh(window, cx));
+        cx.executor().run_until_parked();
+        assert_eq!(view.read(cx).retention_input.read(cx).text(cx), "77");
+        assert_eq!(view.read(cx).selected, Some(1));
+        assert!(view.read(cx).status.starts_with("1 changes"));
+    }
+
+    #[gpui::test]
+    async fn test_local_history_reports_an_empty_history(cx: &mut TestAppContext) {
+        let harness = harness(cx).await;
+        std::fs::remove_file(&harness.path).unwrap();
+        let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        cx.executor().run_until_parked();
+        assert_eq!(view.read(cx).status, "No history for this file yet");
+    }
+```
+
+- [ ] **Step 2: Run the tests to verify they fail**
+
+Run: `VIEW-TESTS`
+Expected: the first test does not compile; the second fails because the retention text is back to "30" and the selection is `Some(0)`; the third fails with the status "0 recorded revisions".
+
+- [ ] **Step 3: Keep the selection and the typed retention**
+
+Add the fields (`retention_loaded: false`, `status_error: false`, `above_cap: false` in `new`) and the helpers:
+
+```rust
+    fn set_status(&mut self, status: impl Into<String>) {
+        self.status = status.into();
+        self.status_error = false;
+    }
+
+    fn set_error(&mut self, status: String) {
+        self.status = status;
+        self.status_error = true;
+    }
+```
+
+Replace every `self.status = ...;` and `this.status = ...;` in `impl HistoryView` by `self.set_status(...)` / `this.set_status(...)`, except the arms that report an error (`Err(error) => ...`), which use `set_error(format!(...))`.
+
+Add:
+
+```rust
+fn empty_state_text(file_scope: bool, query: &str) -> String {
+    if !query.is_empty() {
+        format!("No revision contains “{query}”")
+    } else if file_scope {
+        "No history for this file yet".to_owned()
+    } else {
+        "No history recorded yet".to_owned()
+    }
+}
+
+fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+}
+```
+
+In `refresh`:
+
+1. before spawning, remember the selection:
+
+```rust
+        let selected_timestamp = self
+            .selected
+            .and_then(|index| self.entries.get(index))
+            .map(|entry| entry.revision.timestamp_nanos);
+```
+
+2. the background task also reports whether the file is above the cap. After `let labels = ...;` add:
+
+```rust
+                    let above_cap = file_scope
+                        && fs::metadata(&scope)
+                            .is_ok_and(|metadata| metadata.len() > MAX_RECORDED_FILE_BYTES);
+```
+
+and return `(entries, labels, history.retention_days()?, above_cap)` with `Ok::<_, std::io::Error>`; add `use std::fs;` to the imports and `MAX_RECORDED_FILE_BYTES` to the `project::local_history` imports.
+
+3. the completion closure:
+
+```rust
+                    Ok((entries, labels, retention, above_cap)) => {
+                        this.above_cap = above_cap;
+                        if !this.retention_loaded {
+                            this.retention_input.update(cx, |editor, cx| {
+                                editor.set_text(
+                                    retention.map(|days| days.to_string()).unwrap_or_default(),
+                                    window,
+                                    cx,
+                                )
+                            });
+                            this.retention_loaded = true;
+                        }
+                        this.entries = entries;
+                        this.labels = labels;
+                        this.rebuild_rows();
+                        this.selected = None;
+                        this.selected_label = None;
+                        this.compare_to = None;
+                        this.preview = None;
+                        this.set_status(if this.entries.is_empty() {
+                            empty_state_text(this.file_scope, &query)
+                        } else {
+                            format!("{} recorded revisions", this.entries.len())
+                        });
+                        if !this.entries.is_empty() {
+                            let index = selected_timestamp
+                                .and_then(|timestamp| {
+                                    this.entries.iter().position(|entry| {
+                                        entry.revision.timestamp_nanos == timestamp
+                                    })
+                                })
+                                .unwrap_or(0);
+                            this.select(index, window, cx);
+                        } else if let Some(notice) = this.notice.take() {
+                            this.set_status(notice);
+                        }
+                    }
+```
+
+- [ ] **Step 4: Retention asks with numbers and a date**
+
+Replace the body of `configure_retention` from `let confirmation = window.prompt(` to the end of the function with:
+
+```rust
+        let history = self.history.clone();
+        let writer = self.writer.clone();
+        self.busy = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = async {
+                let detail = cx
+                    .background_spawn(async move {
+                        Ok::<_, std::io::Error>(match days {
+                            None => "All available revisions will be kept.".to_owned(),
+                            Some(0) => {
+                                "Local History stops recording for all projects. Existing revisions are kept."
+                                    .to_owned()
+                            }
+                            Some(days) => {
+                                let cutoff = now_nanos()
+                                    .saturating_sub(u128::from(days) * 86_400_000_000_000);
+                                format!(
+                                    "Keep {days} days? This deletes {} revisions older than {}.",
+                                    history.count_before(cutoff)?,
+                                    time_label(cutoff)
+                                )
+                            }
+                        })
+                    })
+                    .await?;
+                let confirmation = cx
+                    .prompt(
+                        PromptLevel::Info,
+                        "Change Local History retention for all local projects?",
+                        Some(&detail),
+                        &["Apply", "Cancel"],
+                    )
+                    .await;
+                if confirmation != Ok(0) {
+                    return Ok(None);
+                }
+                flush_history(writer).await?;
+                cx.background_spawn(async move {
+                    history.set_retention_days(days)?;
+                    history.prune_expired().map(Some)
+                })
+                .await
+            }
+            .await;
+            this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Ok(Some(_)) => {
+                        this.retention_loaded = false;
+                        this.refresh(window, cx);
+                    }
+                    Ok(None) => this.set_status("Retention change canceled"),
+                    Err(error) => this.set_error(format!("Could not change retention: {error}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+```
+
+Keep the lines before it that read and validate the input; change their status assignment to `self.set_error(...)` for the invalid number.
+
+- [ ] **Step 5: Render the new states**
+
+In `render`:
+
+1. The point-in-time buttons exist only for a folder:
+
+```rust
+                .child(Button::new("export", "Export snapshot to folder…").disabled(self.busy || !has_timestamp).on_click(cx.listener(|this, _, window, cx| this.export(window, cx))))
+                .when(!self.file_scope, |this| {
+                    this.child(Button::new("restore-scope", "Restore to this point in time…").disabled(self.busy || !has_timestamp).on_click(cx.listener(|this, _, window, cx| this.restore_scope(window, cx))))
+                })
+                .child(Button::new("revert", if self.restores_deleted() { "Restore deleted file" } else { "Restore selected file" }).disabled(!can_restore).on_click(cx.listener(|this, _, window, cx| this.restore(None, window, cx))))
+```
+
+with
+
+```rust
+    fn restores_deleted(&self) -> bool {
+        self.preview
+            .as_ref()
+            .is_some_and(|preview| preview.entry.revision.is_deleted())
+    }
+```
+
+2. The timeline column says when a file is too large to be tracked:
+
+```rust
+                .child(v_flex().w(gpui::px(330.)).h_full().border_r_1().border_color(border)
+                    .child(Label::new("Revision timeline"))
+                    .when(self.above_cap, |this| {
+                        this.child(Label::new("This file is larger than 1 MiB, so new revisions are not recorded."))
+                    })
+                    .child(uniform_list(/* unchanged */).track_scroll(self.timeline_scroll.clone()).flex_1().min_h_0()))
+```
+
+3. The status line uses the error color for failures:
+
+```rust
+            .child(div().p_2().border_t_1().border_color(border).child(
+                Label::new(self.status.clone()).text_color(if self.status_error {
+                    cx.theme().colors().error
+                } else {
+                    cx.theme().colors().text
+                }),
+            ))
+```
+
+- [ ] **Step 6: Run the tests**
+
+Run: `VIEW-TESTS`
+Expected: all pass.
+
+- [ ] **Step 7: Commit**
+
+```bash
+cargo fmt --all
+git add crates/editor/src/local_history_view.rs
+git commit -m "feat(local-history): keep user input on refresh and make states explicit
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 11: Documents, CI and the PR description describe the real behaviour
+
+**Files:**
+- Modify: `crates/project/LOCAL_HISTORY.md`
+- Modify: `.github/workflows/local_history_tests.yml`
+- Modify on GitHub: title and body of mgorozii/zed#1
+
+- [ ] **Step 1: Update the workflow**
+
+Replace the three steps from `Test synchronous edit capture` to `Test native history diff rendering` with:
+
+```yaml
+      - name: Test capture hooks
+        run: cargo test --locked -p project --lib test_local_history
+      - name: Test the history window
+        run: cargo test --locked -p editor --lib local_history_view
+```
+
+- [ ] **Step 2: Rewrite the parts of `LOCAL_HISTORY.md` that changed**
+
+In **Open history**, replace the two buttons named **Recover point in time to folder…** and **Recover point in time…** wherever they appear by **Export snapshot to folder…** and **Restore to this point in time…**, and add after the paragraph that starts "Enter a text fragment in the historical search field":
+
+```markdown
+The revision list has focus when the window opens. Up and down move the
+selection, PageUp and PageDown jump to the ends, Enter in the search field
+runs the search, Enter in the name field puts the label, and Esc closes the
+window. Times are local.
+```
+
+In **Recovery**, replace the first bullet with:
+
+```markdown
+- **Restore selected file** restores historical text through the Zed project
+  buffer. On a `(deleted)` revision it is called **Restore deleted file** and
+  recreates the file with the last contents recorded before the deletion.
+  The current contents are saved as a revision first; a missing file records
+  its absence instead.
+```
+
+Replace the bullet that starts with `- **Recover point in time…**` with:
+
+```markdown
+- **Restore to this point in time…** (folders only) builds a scope recovery
+  plan. Files known present are restored. Files with evidence of absence (a
+  recorded deletion, or an observed creation after the selected timestamp)
+  may be moved to the OS Trash; the confirmation lists them and its default
+  answer keeps them. Paths first discovered after the target, without
+  evidence of creation, are kept, and so is any path that cannot be prepared;
+  the status lists both. Dirty/read-only buffers cannot be trashed. A
+  preflight validates worktree membership, checks live bytes and buffer
+  versions, rejects symlink targets/ancestors and checkpoints every affected
+  file before writes. A durable **Before Local History recovery** label is
+  created. This is not an atomic multi-file transaction; a write failure may
+  stop partway. The error reports completed operations, and checkpoints and
+  Trash remain available. Restoring one diff fragment asks for nothing: it is
+  one undoable transaction taken after a checkpoint.
+```
+
+In **Storage and retention**, replace the bullet that starts with `- The process-wide FIFO writer` with:
+
+```markdown
+- One writer thread per process and an exclusive on-disk lock serialize
+  writes. Editor revisions, labels, moves, deletions and flush replies are
+  foreground commands; observations of file contents made by worktree scans
+  wait while a foreground command is queued. When the writer is behind, a
+  revision is dropped if a newer revision of the same file is already queued.
+  A durable global logical clock is reserved before publication. A lost
+  clock index is rebuilt from committed snapshot, label and move filenames.
+- Automatic capture skips files larger than 1 MiB. A corrupt label, move
+  record or bucket index is logged and skipped instead of disabling the
+  store.
+```
+
+Replace `Empty means unlimited (the default).` with `Empty means unlimited. The default is 30 days; a positive value prunes after a prompt that states the cutoff date and the number of revisions.`
+
+In **Capture and known limits**, replace the first paragraph with:
+
+```markdown
+The buffer store records the initial content of a local file buffer and
+every edit, save, reload and rename through its buffer events. Local worktree
+scan events enqueue initial and changed closed-file content, observed
+creation, known deletion and identifiable moves. The scan excludes ignored,
+private, external and special FIFO entries. The writer is shared across local
+projects. Graceful shutdown flushes the foreground queue within GPUI's
+200 ms shutdown timeout: several hundred pending revisions fit; a bulk edit
+followed by quitting within seconds can lose intermediate revisions, while
+the saved final state is recorded at the next project open. Parked scan
+observations are dropped at quit and requested again at the next open.
+Deletions are never parked.
+```
+
+Replace the sentence `GUI alignment and keyboard interaction require runtime UX testing.` with `Keyboard handling is covered by GPUI tests; visual alignment was checked in one manual launch.`
+
+Replace the **Validation** section from the opening code fence to the end of the file with:
+
+````markdown
+```sh
+cargo test --locked -p project --lib local_history
+cargo test --locked -p project --lib test_local_history
+cargo test --locked -p editor --lib local_history_view
+cargo check --locked -p editor -p project_panel
+cargo fmt --all -- --check
+```
+
+The storage tests cover ordering, deduplication, the clock, crash safety,
+labels, moves, point-in-time plans, retention, corruption tolerance, the size
+cap and writer scheduling. Project tests cover capture through worktree
+scans and buffer events on the real filesystem. Editor tests open the window
+on a temporary store and exercise file, fragment and deleted-file restores,
+folder recovery, prompts, time labels, keyboard input and refresh. No test
+reads or writes the user's store. Test count says nothing about IDEA parity.
+````
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add crates/project/LOCAL_HISTORY.md .github/workflows/local_history_tests.yml
+git commit -m "docs(local-history): describe bounded capture, recovery and validation
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+- [ ] **Step 4: Update the PR**
+
+Write the body below to `/tmp/pr1-body.md`, replacing the lines in *Verification* with the results recorded in Task 12, then run `gh pr edit 1 --title "Add Local History with durable revisions, diff, labels and point-in-time recovery" --body-file /tmp/pr1-body.md`.
+
+```markdown
+## Summary
+
+Local History for this fork, modelled on IntelliJ IDEA's: every edit, save and observed external change of a local file is kept as an immutable, compressed revision under the data directory, independent of Git. A native window shows the revision timeline with a diff against the current file and restores a file, one diff fragment, a deleted file, or a whole folder as it was at a point in time.
+
+Design: `docs/superpowers/specs/2026-12-19-local-history-hardening-design.md`. Behaviour and limits: `crates/project/LOCAL_HISTORY.md`.
+
+## What the hardening iteration changed
+
+- Capture is bounded: files above 1 MiB are not tracked, retention defaults to 30 days, editor revisions are written before worktree scan observations, and superseded queued revisions are merged under backlog.
+- Deletions are never delayed or dropped, so a folder recovery cannot bring back a deleted file.
+- A corrupt label, move record or bucket no longer disables the store.
+- A deleted file can be restored from its `(deleted)` revision; restoring a missing file records its absence instead of empty content.
+- Folder recovery keeps and reports paths it cannot prepare; confirmations name the scope and time and default to the safe answer; a fragment restore asks nothing.
+- The window shows local times, takes keyboard input (arrows, PageUp/PageDown, Enter, Esc), keeps the typed retention and selection on refresh, and has explicit empty and error states.
+- Capture lives in `BufferStore` on buffer events; the `language` crate has no Local History API.
+- The window and the buffer store take their history from the caller; no test can reach the user's store.
+
+## Verification
+
+(to be filled from Task 12)
+
+## Known limits
+
+- A bulk edit followed by quitting within seconds can lose intermediate revisions; the saved final state is recorded at the next project open.
+- Files above 1 MiB have no history. The window says so.
+- The 30-day default prunes an existing store on the first launch without asking.
+- Folder recovery opens one buffer per restored file.
+- Not in this iteration: Recent Changes, automatic labels for tests and commits, a settings section, Put Label from menus, history for a selection, revert of selected and later changes.
+
+## Suggested AGENTS.md additions
+
+For `crates/project/AGENTS.md` (to be created by the team if accepted): "Tests that need Local History use `Project::test_with_local_history` with a temporary root. Never construct a `HistoryWriter` on `LocalHistory::default_location()` in a test."
+
+Release Notes:
+
+- Added Local History: revisions of every edit and observed external change, a window with timeline and diff, restore of files, fragments, deleted files and a folder as it was at a point in time
+```
+
+---
+
+### Task 12: Verify everything, review, merge
+
+**Files:** none (verification), then the README marker.
+
+- [ ] **Step 1: Run every gate on the final tree**
+
+```bash
+cd /Users/max/projects/zed-pr-check
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+cargo fmt --all -- --check
+cargo test --locked -p gpui_platform -p project -p language -p editor -p project_panel --features gpui_platform/runtime_shaders --lib
+./script/clippy -p gpui_platform -p project -p language -p editor -p project_panel --features gpui_platform/runtime_shaders
+```
+
+Expected: `cargo fmt` prints nothing; every `test result:` line has `0 failed`; the clippy script ends without an error. One lint is known from before this plan, in a storage test (`unnecessary use of `clone` to create a slice from a reference`): fix it as the compiler suggests. If the script fails in `webrtc-sys`, rerun `cargo check --release -p webrtc-sys` once and start the script again.
+
+Record the counts per crate for the PR description.
+
+- [ ] **Step 2: Confirm no test touched the real store**
+
+```bash
+ls "$HOME/Library/Application Support/Zed/local-history-v1" 2>&1
+```
+
+Expected: `No such file or directory` (this machine has no store yet). If it exists, list its buckets: a test reached the real location; find it with `grep -rn 'default_location' crates --include='*.rs'` and fix it before going on.
+
+- [ ] **Step 3: Launch the real app once**
+
+```bash
+cargo build --locked -p gpui_platform -p zed --features gpui_platform/runtime_shaders
+SMOKE=$(mktemp -d /tmp/zed-lh-smoke.XXXXXX)
+mkdir -p "$SMOKE/project" && printf 'first\n' > "$SMOKE/project/main.rs"
+target/debug/zed --user-data-dir "$SMOKE/data" "$SMOKE/project" > "$SMOKE/zed.log" 2>&1 &
+ZED_PID=$!
+sleep 20
+find "$SMOKE/data" -maxdepth 3 -name 'source-path' | wc -l
+grep -ci 'local history' "$SMOKE/zed.log"
+```
+
+Expected: at least one bucket under `$SMOKE/data` (the scan recorded `main.rs`) and no panic in the log. Try to open the window with AppleScript (`osascript -e 'tell application "System Events" to keystroke "p" using command down'`, then typing `local history` and pressing Enter, then `screencapture -x "$SMOKE/window.png"`). If macOS refuses assistive access, the window itself stays covered by the GPUI tests: say so in the report. Then `kill $ZED_PID` and check with `find "$SMOKE/data" -name '*.snapshot*' | wc -l` that revisions exist.
+
+- [ ] **Step 4: Have the staff engineer review the final diff**
+
+Send the diff (`git diff 9c4be0217f..HEAD --stat` and the files) to the staff engineer persona with the spec and ask for merge blockers only. Fix every blocker with a test, rerun Step 1.
+
+- [ ] **Step 5: Push, merge, clean up**
+
+```bash
+git push origin feature/local-history-tdd
+gh pr checks 1 --watch
+```
+
+When the fork CI is green, remove the two marker lines (and the blank line after them) from `README.md`, commit with `git commit -am "chore: remove review marker after merge check
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"`, push, then:
+
+```bash
+gh pr ready 1
+gh pr merge 1 --merge
+```
+
+The user authorised the merge on 2026-12-19 ("можешь сам сливать когда оно будет достойно работать и покрыто тестами"); removing the marker is part of it and the report says so.
+
+- [ ] **Step 6: Record the outcome**
+
+Update the memory file `fork-pr-readiness-2026-12.md` with the merge and move on to PR #3.
