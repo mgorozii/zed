@@ -23,14 +23,18 @@ list also offers individual hunk copies. Unified diff remains available.
 
 Enter a text fragment in the historical search field and choose **Search** to
 find revisions containing that exact text. Search skips deleted and non-UTF-8
-revisions. Enter a name and choose **Put label** to create a durable named
-checkpoint after all previously queued edits. Labels may be selected as
-recovery/export points independently of file revision rows.
+revisions. Enter a name and choose **Put label** to name a
+point in time after all previously queued edits. A label is selected and
+used like a revision: a folder window restores the folder to it, a file
+window the file.
 
 The revision list has focus when the window opens. Up and down move the
 selection, PageUp and PageDown jump to the ends, Enter in the search field
 runs the search, Enter in the name field puts the label, Enter on a revision
-restores that file, and Esc closes the window. Times are local.
+restores that file, and Esc closes the window. Tab and Shift-Tab move between
+the list and the three fields; the other buttons take the mouse. The list
+does not follow new edits by itself: choose **Refresh**. A search lists the
+revisions that contain the text and says how many there are. Times are local.
 
 Rename/move events are persisted separately from the path-based snapshots.
 Single-file history follows recorded inbound moves (including directory
@@ -42,19 +46,23 @@ are also linked. Unidentified external moves are separate path histories.
 ## Recovery
 
 - **Restore selected file** restores historical text through the Zed project
-  buffer. On a `(deleted)` revision it is called **Restore deleted file** and
-  recreates the file with the last contents recorded before the deletion.
-  The current contents are saved as a revision first; a missing file records
-  its absence instead.
+  buffer and writes the file to disk. The state before it, unsaved edits
+  included, is saved as a revision first. On a `(deleted)` revision of a
+  missing file it is called **Restore deleted file**: the file is recreated
+  with the last contents recorded before the deletion. A deleted file that is
+  no longer open is reached through the history window of the folder that
+  contained it.
 - **Restore →** or **Restore fragment** applies the selected inverse diff hunk
   to the current file, preserving unrelated changes. Historical comparison mode
   disables in-place fragment recovery.
 - **Export snapshot to folder…** reconstructs the recorded file tree
   at the selected revision or label timestamp into a new private directory
   under a chosen parent. It never overwrites source files and supports raw
-  binary snapshots.
-- **Restore to this point in time…** (folders only) builds a scope recovery
-  plan. Files known present are restored. Files with evidence of absence (a
+  binary snapshots. A point with nothing recorded gives an error instead of
+  an empty folder.
+- **Restore to this point in time…** (folders, and a selected label in a
+  file window) builds a scope recovery plan. Files known present are restored
+  when their contents differ. Files with evidence of absence (a
   recorded deletion, or an observed creation after the selected timestamp)
   may be moved to the OS Trash; the confirmation lists them and its default
   answer keeps them. Paths first discovered after the target, without
@@ -104,6 +112,9 @@ Snapshots live in `paths::data_dir()/local-history-v1`; on macOS, normally
   revision is dropped if a newer revision of the same file is already queued.
   A durable global logical clock is reserved before publication. A lost
   clock index is rebuilt from committed snapshot, label and move filenames.
+- A UTF-8 byte order mark is not part of a revision: a Zed buffer keeps it
+  apart from the text. A restore through an open file keeps the file's mark;
+  an exported snapshot or a recreated file has none.
 - Automatic capture skips files larger than 1 MiB. A corrupt label, move
   record or bucket index is logged and skipped instead of disabling the
   store.
@@ -111,10 +122,10 @@ Snapshots live in `paths::data_dir()/local-history-v1`; on macOS, normally
   rename links are separately represented.
 - The **Retention** field in the history window configures calendar days for
   all local projects. Empty means unlimited. The default is 30 days; a
-  positive value prunes after a prompt that states the cutoff date and the
-  number of revisions. Zero disables automatic capture without deleting
-  existing history. Pruning keeps the latest pre-cutoff snapshot per file as
-  an anchor. The writer also checks expiry daily during activity. Explicit
+  positive value prunes after a prompt that states the cutoff date and how
+  many revisions and labels it deletes. Zero disables automatic capture without deleting
+  existing history. Pruning keeps the latest pre-cutoff revision per file as
+  an anchor and, for a deleted file, the contents before the deletion. The writer also checks expiry daily during activity. Explicit
   recovery backups remain enabled. Retention does not guarantee
   reconstructibility before the cutoff.
 - Storage is unencrypted. Do not place it in shared or synced storage.

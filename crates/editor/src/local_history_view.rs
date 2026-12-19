@@ -7,8 +7,8 @@ use crate::{
 use gpui::{
     App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, Div, ElementId, Entity,
     FocusHandle, Focusable, Hsla, PathPromptOptions, PromptLevel, Render, ScrollStrategy, Stateful,
-    TaskExt as _, TitlebarOptions, UniformListScrollHandle, Window, WindowOptions, div, prelude::*,
-    uniform_list,
+    TaskExt as _, TitlebarOptions, UniformListScrollHandle, Window, WindowOptions, actions, div,
+    prelude::*, uniform_list,
 };
 use language::{Buffer, Capability};
 use project::{
@@ -25,6 +25,9 @@ use std::{
     sync::Arc,
 };
 use ui::{Button, Label, prelude::*};
+
+// Tab moves between the fields of the window instead of moving the selection.
+actions!(local_history, [FocusNext, FocusPrevious]);
 
 pub fn open(scope: PathBuf, project: Entity<Project>, cx: &mut App) {
     // The editor always supplies a file, including an unsaved or deleted file.
@@ -196,19 +199,20 @@ fn time_label(timestamp_nanos: u128) -> String {
         .unwrap_or_else(|| timestamp_nanos.to_string())
 }
 
-/// `time · path · marker`. The path is left out in a window about a single file.
+/// `(deleted) · time · path`. The marker comes first, so a narrow list still shows it.
+/// The path is left out in a window about a single file.
 fn revision_label(revision: &Revision, relative: Option<&std::ffi::OsStr>) -> String {
     let marker = if revision.is_deleted() {
-        " (deleted)"
+        "(deleted) · "
     } else if revision.is_created() {
-        " (created)"
+        "(created) · "
     } else {
         ""
     };
     let time = time_label(revision.timestamp_nanos);
     match relative {
-        Some(relative) => format!("{time} · {}{marker}", relative.to_string_lossy()),
-        None => format!("{time}{marker}"),
+        Some(relative) => format!("{marker}{time} · {}", relative.to_string_lossy()),
+        None => format!("{marker}{time}"),
     }
 }
 
@@ -258,6 +262,25 @@ struct RecoveryPrompt {
     buttons: Vec<String>,
 }
 
+/// Recorded or on-disk bytes as the text Zed shows. A byte order mark belongs to the
+/// file's encoding and is left out, as a buffer leaves it out.
+fn text_of(bytes: Vec<u8>) -> std::io::Result<String> {
+    let text = String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::other(
+            "the state is not UTF-8 text; Export snapshot to folder… writes its bytes",
+        )
+    })?;
+    Ok(match text.strip_prefix('\u{feff}') {
+        Some(text) => text.to_owned(),
+        None => text,
+    })
+}
+
+/// The text a revision recorded, or `None` when it cannot be read or is not text.
+fn recorded_text(revision: &Revision) -> Option<String> {
+    text_of(revision.read().ok()?).ok()
+}
+
 /// "1 file" or "3 files".
 fn count(count: usize, singular: &str, plural: &str) -> String {
     if count == 1 {
@@ -287,10 +310,16 @@ fn recovery_prompt(
     unknown: usize,
     kept: &[String],
 ) -> RecoveryPrompt {
-    let mut detail = format!(
-        "{} will be restored. Each file is saved as a revision first.",
-        count(targets, "file", "files")
-    );
+    // With nothing to restore, the safe answer is to leave everything as it is.
+    let changes = targets > 0;
+    let mut detail = if changes {
+        format!(
+            "Up to {} will be restored. Each restored file is saved as a revision first.",
+            count(targets, "file", "files")
+        )
+    } else {
+        "No file contents change.".to_owned()
+    };
     if unknown > 0 {
         let verb = if unknown == 1 { "has" } else { "have" };
         detail.push_str(&format!(
@@ -315,14 +344,24 @@ fn recovery_prompt(
             listed(kept)
         ));
     }
-    let mut buttons = vec!["Restore contents only".to_owned()];
+    let mut buttons = vec![
+        if changes {
+            "Restore contents only"
+        } else {
+            "Cancel"
+        }
+        .to_owned(),
+    ];
     if !removals.is_empty() {
+        let verb = if changes { "Restore and move" } else { "Move" };
         buttons.push(format!(
-            "Restore and move {} to Trash",
+            "{verb} {} to Trash",
             count(removals.len(), "newer file", "newer files")
         ));
     }
-    buttons.push("Cancel".to_owned());
+    if changes {
+        buttons.push("Cancel".to_owned());
+    }
     RecoveryPrompt {
         title: format!("Restore {} to {time}?", scope.display()),
         detail,
@@ -381,9 +420,8 @@ fn recovery_targets(
     let mut plan = history.recovery_plan(scopes, timestamp)?;
     if file_scope {
         plan.restore = history.file_state_at(scope, timestamp)?;
-        if !plan.restore.is_empty() {
-            plan.remove.clear();
-        }
+        // A window about one file never offers to move it to the Trash.
+        plan.remove.clear();
     }
     let mut targets = RecoveryTargets {
         files: Vec::new(),
@@ -401,11 +439,7 @@ fn recovery_targets(
     for (source, revision) in plan.restore {
         let contents = revision
             .read()
-            .and_then(|bytes| {
-                String::from_utf8(bytes).map_err(|_| {
-                    std::io::Error::other("not UTF-8 text; use export to recover its bytes")
-                })
-            })
+            .and_then(text_of)
             .map_err(|error| format!("{}: {error}", source.display()));
         match contents {
             Ok(mut historical) => {
@@ -462,7 +496,7 @@ async fn prepare_restores(
             anyhow::ensure!(writable, "the file is read-only");
             let disk_matches = disk
                 .as_ref()
-                .and_then(|bytes| String::from_utf8(bytes.clone()).ok())
+                .and_then(|bytes| text_of(bytes.clone()).ok())
                 .is_some_and(|mut disk_text| {
                     text::LineEnding::normalize(&mut disk_text);
                     disk_text == historical
@@ -806,7 +840,7 @@ impl HistoryView {
             }),
             label_input: cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
-                editor.set_placeholder_text("Name a checkpoint", window, cx);
+                editor.set_placeholder_text("Label name", window, cx);
                 editor
             }),
             retention_input: cx.new(|cx| {
@@ -1143,6 +1177,20 @@ impl HistoryView {
         }
     }
 
+    /// Tab moves between the list and the three fields, in the order they are shown.
+    fn focus_adjacent(&self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let mut handles = vec![self.focus_handle.clone()];
+        for editor in [&self.search_input, &self.label_input, &self.retention_input] {
+            handles.push(editor.read(cx).focus_handle(cx).clone());
+        }
+        let current = handles
+            .iter()
+            .position(|handle| handle.is_focused(window))
+            .unwrap_or(0) as isize;
+        let next = (current + step).rem_euclid(handles.len() as isize) as usize;
+        window.focus(&handles[next], cx);
+    }
+
     fn selected_timestamp(&self) -> Option<u128> {
         self.selected_label.or_else(|| {
             self.selected
@@ -1157,13 +1205,13 @@ impl HistoryView {
         }
         let name = self.label_input.read(cx).text(cx);
         if name.trim().is_empty() {
-            self.set_error("Enter a checkpoint name");
+            self.set_error("Enter a label");
             cx.notify();
             return;
         }
         let scope = self.scope.clone();
         self.busy = true;
-        self.set_status("Saving checkpoint…");
+        self.set_status("Saving label…");
         let writer = self.writer.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = put_history_label(writer, scope, name).await;
@@ -1175,7 +1223,7 @@ impl HistoryView {
                             .update(cx, |editor, cx| editor.set_text("", window, cx));
                         this.refresh(window, cx);
                     }
-                    Err(error) => this.set_error(format!("Could not save checkpoint: {error}")),
+                    Err(error) => this.set_error(format!("Could not save label: {error}")),
                 }
                 cx.notify();
             })
@@ -1198,9 +1246,14 @@ impl HistoryView {
         for editor in [&self.old_editor, &self.current_editor, &self.diff_editor] {
             Self::set_preview_text(editor, String::new(), window, cx);
         }
-        self.set_status(
-            "Checkpoint selected. Restore or export the recorded state at this point in time.",
-        );
+        if let Some(notice) = self.notice.take() {
+            self.set_status(notice);
+        } else {
+            self.set_status(
+                "Label selected. Restore to this point in time, \
+                 or export the recorded state.",
+            );
+        }
         cx.notify();
     }
 
@@ -1232,9 +1285,8 @@ impl HistoryView {
                     if !query.is_empty() {
                         let mut filtered = Vec::new();
                         for entry in entries {
-                            if !entry.revision.is_deleted()
-                                && String::from_utf8(entry.revision.read()?)
-                                    .is_ok_and(|text| text.contains(&query))
+                            if recorded_text(&entry.revision)
+                                .is_some_and(|text| text.contains(&query))
                             {
                                 filtered.push(entry);
                             }
@@ -1278,6 +1330,13 @@ impl HistoryView {
                         this.preview = None;
                         // A preview of the previous list may still be loading.
                         this.selection_load += 1;
+                        // The selection's own status follows, so the count waits as a notice.
+                        if !query.is_empty() && !this.entries.is_empty() {
+                            this.notice = Some(format!(
+                                "Found in {}",
+                                count(this.entries.len(), "revision", "revisions")
+                            ));
+                        }
                         let recorded = this.entries.len();
                         this.set_status(if this.entries.is_empty() {
                             empty_state_text(this.file_scope, &query)
@@ -1377,10 +1436,8 @@ impl HistoryView {
                     } else {
                         open_text.or_else(|| disk.clone())
                     };
-                    let mut historical =
-                        String::from_utf8(historical_bytes.clone().unwrap_or_default())?;
-                    let mut current =
-                        String::from_utf8(comparison_bytes.clone().unwrap_or_default())?;
+                    let mut historical = text_of(historical_bytes.clone().unwrap_or_default())?;
+                    let mut current = text_of(comparison_bytes.clone().unwrap_or_default())?;
                     text::LineEnding::normalize(&mut historical);
                     text::LineEnding::normalize(&mut current);
                     let hunks = history_hunks(&current, &historical);
@@ -1439,10 +1496,7 @@ impl HistoryView {
                     }
                     Err(error) => match this.notice.take() {
                         Some(notice) => this.set_status(notice),
-                        None => this.set_error(format!(
-                            "Text preview unavailable: {error}. \
-                             You can still export the recorded state."
-                        )),
+                        None => this.set_error(format!("Text preview unavailable: {error}")),
                     },
                 }
                 cx.notify();
@@ -1557,12 +1611,26 @@ impl HistoryView {
                             Some(days) => {
                                 let cutoff = now_nanos()
                                     .saturating_sub(u128::from(days) * 86_400_000_000_000);
-                                let removed = counted.count_before(cutoff)?;
-                                format!(
-                                    "Keep {days} days? This deletes {} older than {}.",
-                                    count(removed, "revision", "revisions"),
-                                    time_label(cutoff)
-                                )
+                                let (revisions, labels) = counted.count_before(cutoff)?;
+                                let mut removed = Vec::new();
+                                if revisions > 0 {
+                                    removed.push(count(revisions, "revision", "revisions"));
+                                }
+                                if labels > 0 {
+                                    removed.push(count(labels, "label", "labels"));
+                                }
+                                let date = time_label(cutoff);
+                                if removed.is_empty() {
+                                    format!(
+                                        "Keep {days} days? \
+                                         No revision or label is older than {date}."
+                                    )
+                                } else {
+                                    format!(
+                                        "Keep {days} days? This deletes {} older than {date}.",
+                                        removed.join(" and ")
+                                    )
+                                }
                             }
                         })
                     })
@@ -1581,15 +1649,24 @@ impl HistoryView {
                 flush_history(writer).await?;
                 cx.background_spawn(async move {
                     history.set_retention_days(days)?;
-                    history.prune_expired().map(Some)
+                    history.prune_expired()
                 })
                 .await
+                .map(Some)
             }
             .await;
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
-                    Ok(Some(_)) => {
+                    Ok(Some(removed)) => {
+                        this.notice = Some(match days {
+                            None => "Retention is now unlimited".to_owned(),
+                            Some(0) => "Automatic recording is now off for all projects".to_owned(),
+                            Some(days) => format!(
+                                "Retention set to {days} days; \
+                                 {removed} expired revisions and labels removed"
+                            ),
+                        });
                         this.retention_loaded = false;
                         this.refresh(window, cx);
                     }
@@ -1936,16 +2013,25 @@ impl HistoryView {
             return;
         }
         let source = preview.target.clone();
-        let restored_name = source.file_name().map_or_else(
-            || source.display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        );
         let restored_time = time_label(preview.entry.revision.timestamp_nanos);
-        let deleted = preview.entry.revision.is_deleted();
+        let deleted = self.restores_deleted();
+        // A folder window lists several files, so it names the one it restores by its path.
+        let restored_name = (!self.file_scope)
+            .then(|| source.strip_prefix(&self.scope).ok())
+            .flatten()
+            .filter(|relative| !relative.as_os_str().is_empty())
+            .map(|relative| relative.display().to_string())
+            .unwrap_or_else(|| {
+                source.file_name().map_or_else(
+                    || source.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                )
+            });
         let (title, detail) = if deleted {
             (
                 format!("Restore deleted {restored_name}?"),
-                "The file is written to disk with the contents recorded before it was deleted."
+                "The file is recreated with the contents recorded \
+                 before it was deleted."
                     .to_owned(),
             )
         } else {
@@ -2105,7 +2191,7 @@ impl HistoryView {
                     Ok(true) => {
                         this.notice = Some(format!(
                             "Restored {restored_name} to {restored_time}; \
-                             the previous contents are saved as a revision"
+                             the previous state is saved as a revision"
                         ));
                         this.refresh(window, cx);
                     }
@@ -2156,10 +2242,11 @@ impl Focusable for HistoryView {
 }
 
 impl HistoryView {
+    /// The file is gone and the selected revision holds the contents recorded before that.
     fn restores_deleted(&self) -> bool {
         self.preview
             .as_ref()
-            .is_some_and(|preview| preview.entry.revision.is_deleted())
+            .is_some_and(|preview| preview.entry.revision.is_deleted() && preview.disk.is_none())
     }
 
     /// The selection can be written back as a whole file.
@@ -2173,12 +2260,13 @@ impl HistoryView {
     }
 
     fn copy_fragment(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(preview) = &self.preview
-            && let Some(hunk) = preview.hunks.get(index)
-        {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                preview.historical[hunk.historical_bytes.clone()].to_owned(),
-            ));
+        let fragment = self.preview.as_ref().and_then(|preview| {
+            let hunk = preview.hunks.get(index)?;
+            Some(preview.historical[hunk.historical_bytes.clone()].to_owned())
+        });
+        if let Some(fragment) = fragment {
+            cx.write_to_clipboard(ClipboardItem::new_string(fragment));
+            self.set_status("Fragment copied");
         }
     }
 
@@ -2198,7 +2286,7 @@ impl HistoryView {
         h_flex()
             .p_2()
             .gap_2()
-            .child(Label::new(title))
+            .child(div().flex_1().min_w_0().child(Label::new(title).truncate()))
             .child(
                 Button::new("refresh", "Refresh")
                     .disabled(self.busy)
@@ -2209,8 +2297,8 @@ impl HistoryView {
                     .disabled(point_in_time)
                     .on_click(cx.listener(|this, _, window, cx| this.export(window, cx))),
             )
-            // For a single file it would do the same as restoring the selected revision.
-            .when(!self.file_scope, |this| {
+            // For a revision of a single file, Restore selected file does the same.
+            .when(!self.file_scope || self.selected_label.is_some(), |this| {
                 this.child(
                     Button::new("restore-scope", "Restore to this point in time…")
                         .disabled(point_in_time)
@@ -2250,7 +2338,7 @@ impl HistoryView {
         h_flex()
             .p_2()
             .gap_2()
-            .child(Label::new("Retention (calendar days; 0 = off)"))
+            .child(Label::new("Retention (days; empty = unlimited, 0 = off)"))
             .child(div().w(gpui::px(100.)).child(self.retention_input.clone()))
             .child(
                 Button::new("retention", "Apply")
@@ -2262,19 +2350,24 @@ impl HistoryView {
             .child(
                 Button::new(
                     "pin-patch",
-                    if pinned {
-                        "Clear patch base"
-                    } else {
-                        "Pin patch base"
+                    match self.patch_base {
+                        Some(timestamp) => format!("Clear patch base ({})", time_label(timestamp)),
+                        None => "Pin patch base".to_owned(),
                     },
                 )
-                .disabled(self.busy || (!has_timestamp && !pinned))
+                .disabled(self.busy || (!has_timestamp && pinned))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.patch_base = if this.patch_base.is_some() {
                         None
                     } else {
                         this.selected_timestamp()
                     };
+                    this.set_status(if this.patch_base.is_some() {
+                        "Patch base pinned. Select a later revision, \
+                         then choose Export scope patch…"
+                    } else {
+                        "Patch base cleared"
+                    });
                     cx.notify();
                 })),
             )
@@ -2354,10 +2447,14 @@ impl HistoryView {
                 Button::new("copy-version", "Copy revision")
                     .disabled(self.preview.is_none())
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(preview) = &this.preview {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                preview.historical.clone(),
-                            ));
+                        let text = this
+                            .preview
+                            .as_ref()
+                            .map(|preview| preview.historical.clone());
+                        if let Some(text) = text {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            this.set_status("Revision copied");
+                            cx.notify();
                         }
                     })),
             )
@@ -2475,7 +2572,18 @@ impl Render for HistoryView {
                 this.select_edge(false, window, cx)
             }))
             .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| this.confirm(window, cx)))
-            .on_action(cx.listener(|_, _: &menu::Cancel, window, _| window.remove_window()))
+            .on_action(
+                cx.listener(|this, _: &FocusNext, window, cx| this.focus_adjacent(1, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| {
+                this.focus_adjacent(-1, window, cx)
+            }))
+            // A restore that is running needs the window that reports its outcome.
+            .on_action(cx.listener(|this, _: &menu::Cancel, window, _| {
+                if !this.busy {
+                    window.remove_window()
+                }
+            }))
             .size_full()
             .bg(cx.theme().colors().background)
             .child(self.render_toolbar(cx))
@@ -2802,7 +2910,10 @@ mod tests {
             "{title}"
         );
         assert!(title.ends_with('?'), "{title}");
-        assert!(detail.starts_with("3 files will be restored."), "{detail}");
+        assert!(
+            detail.starts_with("Up to 3 files will be restored."),
+            "{detail}"
+        );
         cx.simulate_prompt_answer("Restore contents only");
         settle(&view, cx).await;
         harness.writer.flush_all().await.unwrap();
@@ -2901,7 +3012,7 @@ mod tests {
         );
         assert_eq!(
             prompt.detail,
-            "3 files will be restored. Each file is saved as a revision first. \
+            "Up to 3 files will be restored. Each restored file is saved as a revision first. \
              1 path has no recorded history at that point and will be kept.\n\n\
              These files did not exist at that point:\n/project/new.rs\n\n\
              These cannot be prepared and will be kept:\n/project/odd: not a regular file"
@@ -2911,7 +3022,22 @@ mod tests {
         assert_eq!(prompt.buttons, ["Restore contents only", "Cancel"]);
         assert_eq!(
             prompt.detail,
-            "3 files will be restored. Each file is saved as a revision first."
+            "Up to 3 files will be restored. Each restored file is saved as a revision first."
+        );
+
+        // With nothing to restore the safe answer is to leave everything as it is.
+        let prompt = recovery_prompt(
+            Path::new("/project"),
+            "Today at 2:22 PM",
+            0,
+            &[PathBuf::from("/project/new.rs")],
+            0,
+            &[],
+        );
+        assert_eq!(prompt.buttons, ["Cancel", "Move 1 newer file to Trash"]);
+        assert_eq!(
+            prompt.detail,
+            "No file contents change.\n\nThese files did not exist at that point:\n/project/new.rs"
         );
     }
 
@@ -2969,8 +3095,12 @@ mod tests {
         history.record_deleted(&path, now_nanos()).unwrap();
         let revision = history.revisions(&path).unwrap().pop().unwrap();
         assert!(revision.is_deleted());
+        // The marker comes first, so a narrow list still shows it.
         let row = revision_label(&revision, Some(std::ffi::OsStr::new("a/mod.rs")));
-        assert!(row.ends_with(" · a/mod.rs (deleted)"), "{row}");
+        assert!(
+            row.starts_with("(deleted) ") && row.ends_with(" · a/mod.rs"),
+            "{row}"
+        );
     }
 
     #[gpui::test]
@@ -3184,7 +3314,7 @@ mod tests {
             "Change Local History retention for all local projects?"
         );
         assert!(
-            detail.starts_with("Keep 7 days? This deletes 0 revisions older than "),
+            detail.starts_with("Keep 7 days? No revision or label is older than "),
             "{detail}"
         );
         assert_eq!(harness.history.retention_days().unwrap(), Some(30));
@@ -3204,6 +3334,10 @@ mod tests {
         cx.simulate_prompt_answer("Apply");
         settle(&view, cx).await;
         assert_eq!(harness.history.retention_days().unwrap(), Some(7));
+        assert_eq!(
+            read_view(&view, cx, |view| view.status.clone()),
+            "Retention set to 7 days; 0 expired revisions and labels removed"
+        );
 
         in_view(&view, cx, |view, window, cx| {
             view.retention_input
@@ -3216,5 +3350,195 @@ mod tests {
             read_view(&view, cx, |view| view.status.clone()),
             "Enter a number of days, or leave empty to keep every revision"
         );
+    }
+
+    #[gpui::test]
+    async fn test_local_history_restores_a_file_that_has_a_byte_order_mark(
+        cx: &mut TestAppContext,
+    ) {
+        let harness = harness(cx).await;
+        let mark = [0xef, 0xbb, 0xbf];
+        std::fs::write(&harness.path, [mark.as_slice(), b"current\n"].concat()).unwrap();
+        // What a worktree scan records: the bytes of the file, mark included.
+        let mut scanned = mark.to_vec();
+        scanned.extend_from_slice(b"before\n");
+        harness
+            .history
+            .record(&harness.path, &scanned, now_nanos())
+            .unwrap();
+        let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        settle(&view, cx).await;
+        read_view(&view, cx, |view| {
+            let preview = view.preview.as_ref().unwrap();
+            assert_eq!(preview.historical, "before\n");
+            assert_eq!(preview.current, "current\n");
+        });
+        in_view(&view, cx, |view, window, cx| view.restore(None, window, cx));
+        cx.executor().run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Restore");
+        settle(&view, cx).await;
+        harness.writer.flush_all().await.unwrap();
+        assert_eq!(
+            std::fs::read(&harness.path).unwrap(),
+            [mark.as_slice(), b"before\n"].concat()
+        );
+        assert!(
+            recorded(&harness.history, &harness.path)
+                .iter()
+                .all(|text| !text.contains('\u{feff}'))
+        );
+    }
+
+    #[gpui::test]
+    async fn test_local_history_restores_a_deleted_revision_like_any_other_when_the_file_is_back(
+        cx: &mut TestAppContext,
+    ) {
+        let harness = harness(cx).await;
+        harness
+            .history
+            .record_deleted(&harness.path, now_nanos())
+            .unwrap();
+        std::fs::write(&harness.path, "back\n").unwrap();
+        harness
+            .history
+            .record(&harness.path, b"back\n", now_nanos())
+            .unwrap();
+        let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        settle(&view, cx).await;
+        in_view(&view, cx, |view, window, cx| view.select(1, window, cx));
+        settle(&view, cx).await;
+        assert!(!read_view(&view, cx, |view| view.restores_deleted()));
+        in_view(&view, cx, |view, window, cx| view.restore(None, window, cx));
+        cx.executor().run_until_parked();
+        let (title, detail) = cx.pending_prompt().unwrap();
+        assert!(title.starts_with("Restore main.rs to "), "{title}");
+        assert!(
+            detail.starts_with("The current contents are saved as a revision first"),
+            "{detail}"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_local_history_label_in_a_file_window_never_offers_to_trash_the_file(
+        cx: &mut TestAppContext,
+    ) {
+        let harness = harness(cx).await;
+        let path = harness.path.parent().unwrap().join("labelled.rs");
+        let label = harness
+            .history
+            .put_label_at(&path, "start", now_nanos())
+            .unwrap();
+        harness.history.record_deleted(&path, now_nanos()).unwrap();
+        std::fs::write(&path, "new\n").unwrap();
+        harness
+            .history
+            .record_created(&path, b"new\n", now_nanos())
+            .unwrap();
+        let (view, cx) = open_view(&harness, path.clone(), true, cx);
+        settle(&view, cx).await;
+        in_view(&view, cx, |view, window, cx| {
+            view.select_label(label.timestamp_nanos, window, cx);
+            view.confirm(window, cx);
+        });
+        settle(&view, cx).await;
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(
+            read_view(&view, cx, |view| view.status.clone()),
+            "Nothing to restore"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_local_history_search_skips_a_revision_that_cannot_be_read(
+        cx: &mut TestAppContext,
+    ) {
+        let harness = harness(cx).await;
+        harness
+            .history
+            .record(&harness.path, b"needle\n", now_nanos())
+            .unwrap();
+        let damaged = harness.history.revisions(&harness.path).unwrap()[0]
+            .path()
+            .to_path_buf();
+        std::fs::write(&damaged, b"damaged").unwrap();
+        let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        settle(&view, cx).await;
+        in_view(&view, cx, |view, window, cx| {
+            view.search_input
+                .update(cx, |editor, cx| editor.set_text("needle", window, cx));
+            view.refresh(window, cx);
+        });
+        settle(&view, cx).await;
+        read_view(&view, cx, |view| {
+            assert_eq!(view.entries.len(), 1);
+            assert_eq!(view.status, "Found in 1 revision");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_local_history_escape_waits_until_nothing_is_running(cx: &mut TestAppContext) {
+        let harness = harness(cx).await;
+        load_default_keymap(cx);
+        let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        settle(&view, cx).await;
+        let weak = view.downgrade();
+        in_view(&view, cx, |view, _, _| view.busy = true);
+        cx.simulate_keystrokes("escape");
+        cx.executor().run_until_parked();
+        drop(view);
+        assert!(weak.upgrade().is_some());
+    }
+
+    #[gpui::test]
+    async fn test_local_history_tab_moves_the_focus_not_the_selection(cx: &mut TestAppContext) {
+        let harness = harness(cx).await;
+        load_default_keymap(cx);
+        let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        settle(&view, cx).await;
+        let root_focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| view.read(cx).focus_handle.is_focused(window))
+        };
+        let focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let view = view.read(cx);
+                [
+                    view.focus_handle.is_focused(window),
+                    view.search_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window),
+                    view.label_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window),
+                    view.retention_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window),
+                ]
+            })
+        };
+        let press = |keys: &'static str, cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes(keys);
+            cx.executor().run_until_parked();
+        };
+        // List, search, name, retention, then back to the list.
+        for step in 1..4 {
+            press("tab", cx);
+            assert_eq!(
+                focused(cx)[step],
+                true,
+                "after {step} tabs: {:?}",
+                focused(cx)
+            );
+            assert_eq!(read_view(&view, cx, |view| view.selected), Some(0));
+        }
+        press("tab", cx);
+        assert!(root_focused(cx));
+        press("shift-tab", cx);
+        assert!(focused(cx)[3]);
+        press("shift-tab", cx);
+        assert!(focused(cx)[2]);
     }
 }

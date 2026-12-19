@@ -129,6 +129,13 @@
     },
   },
   {
+    "context": "LocalHistory || (LocalHistory > Editor)",
+    "bindings": {
+      "tab": "local_history::FocusNext",
+      "shift-tab": "local_history::FocusPrevious"
+    }
+  },
+  {
     "context": "Editor && mode == full",
     "bindings": {
       "shift-enter": "editor::Newline",

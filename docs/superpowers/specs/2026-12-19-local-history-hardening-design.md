@@ -131,3 +131,18 @@ On this machine add `-p gpui_platform --features gpui_platform/runtime_shaders` 
 - Checkpoints written through the writer queue: today they take the store lock directly, which can abort a restore with "File changed during checkpoint". Safe, rare.
 - Writing recovered files without opening a buffer for each.
 - Stamp of a disk observation is its enqueue time; revision kinds (typed, saved, external) are not stored; per-file "last N days with changes" retention; moving retention into settings.
+
+## Amendments after the review of 2026-12-19
+
+Three reviewers (Rust staff engineer, IDEA user, UX designer) read the finished branch. What changed:
+
+- A revision does not contain a UTF-8 byte order mark. Zed keeps it apart from a buffer's text; with the mark recorded, restoring a scanned state wrote a doubled mark and a restore from the project panel refused a file that has one.
+- An edit of a file is written after the parked disk state of that file, so the newest revision is never the text that was on disk before the edit.
+- A revision that cannot be recorded for one path (a name that is not UTF-8) no longer fails the next label and flush.
+- Retention counts the labels it deletes, and keeps the contents before a deletion marker so a deleted file stays restorable.
+- A `(deleted)` revision of a file that exists again is restored like any revision, with the regular confirmation.
+- Enter on a label in a file window restores that file and never offers to move it to the Trash. The window shows the point-in-time button for a selected label.
+- Tab and Shift-Tab move between the list and the three fields instead of moving the selection. Esc does not close the window while a restore runs.
+- A search skips a revision that cannot be read. Exporting a point with nothing recorded is an error.
+- A point-in-time confirmation says "Up to N files"; with nothing to restore its first button is Cancel.
+- Window texts use "label" for a named point and "revision" for a recorded state.

@@ -375,6 +375,7 @@ impl LocalHistory {
         created: bool,
         force: bool,
     ) -> io::Result<()> {
+        let contents = contents.map(without_byte_order_mark);
         if !path.is_absolute()
             || path
                 .components()
@@ -525,41 +526,51 @@ impl LocalHistory {
                 Self::sync_directory(&self.directory_for(&source))?;
             }
         }
-        let directory = self.root.join(".labels");
-        match fs::read_dir(&directory) {
-            Ok(entries) => {
-                for entry in entries {
-                    let entry = entry?;
-                    if !entry.file_type()?.is_file() {
-                        continue;
-                    }
-                    let name = entry.file_name();
-                    let timestamp = name
-                        .to_str()
-                        .and_then(|name| name.strip_suffix(".label"))
-                        .and_then(|name| name.split_once('-'))
-                        .and_then(|(timestamp, _)| timestamp.parse::<u128>().ok());
-                    if timestamp.is_some_and(|timestamp| timestamp < cutoff) {
-                        fs::remove_file(entry.path())?;
-                        removed += 1;
-                    }
-                }
-                Self::sync_directory(&directory)?;
+        let labels = self.expired_labels(cutoff)?;
+        if !labels.is_empty() {
+            for label in &labels {
+                fs::remove_file(label)?;
+                removed += 1;
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            Self::sync_directory(&self.root.join(".labels"))?;
         }
         Ok(removed)
     }
 
-    /// What `prune_before` would remove, for a confirmation.
-    pub fn count_before(&self, cutoff: u128) -> io::Result<usize> {
+    /// Label files older than the cutoff. A file with another name is not a label.
+    fn expired_labels(&self, cutoff: u128) -> io::Result<Vec<PathBuf>> {
+        let entries = match fs::read_dir(self.root.join(".labels")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut expired = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let expired_at = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(".label"))
+                .and_then(|name| name.split_once('-'))
+                .and_then(|(timestamp, _)| timestamp.parse::<u128>().ok());
+            if expired_at.is_some_and(|timestamp| timestamp < cutoff) {
+                expired.push(entry.path());
+            }
+        }
+        Ok(expired)
+    }
+
+    /// What `prune_before` would remove, for a confirmation: revisions and labels.
+    pub fn count_before(&self, cutoff: u128) -> io::Result<(usize, usize)> {
         let _lock = self.lock()?;
         let mut expired = 0;
         for source in self.tracked_sources()? {
             expired += self.expired_revisions(&source, cutoff)?.len();
         }
-        Ok(expired)
+        Ok((expired, self.expired_labels(cutoff)?.len()))
     }
 
     pub fn prune_expired(&self) -> io::Result<usize> {
@@ -926,16 +937,21 @@ impl LocalHistory {
     }
 
     /// Revisions older than the cutoff, except the latest one before it, which
-    /// stays as the per-file anchor.
+    /// stays as the per-file anchor. When that anchor is a deletion, the
+    /// contents before it stay too, so the file remains recoverable.
     fn expired_revisions(&self, source: &Path, cutoff: u128) -> io::Result<Vec<Revision>> {
         let revisions = self.revisions(source)?;
         let expired = revisions
             .iter()
             .take_while(|revision| revision.timestamp_nanos < cutoff)
             .count();
+        let deleted = expired > 0
+            && revisions
+                .get(expired - 1)
+                .is_some_and(|revision| revision.is_deleted());
         Ok(revisions
             .into_iter()
-            .take(expired.saturating_sub(1))
+            .take(expired.saturating_sub(1 + usize::from(deleted)))
             .collect())
     }
 
@@ -1037,6 +1053,11 @@ impl LocalHistory {
         states: BTreeMap<PathBuf, Revision>,
         parent: &Path,
     ) -> io::Result<PathBuf> {
+        if states.is_empty() {
+            return Err(io::Error::other(
+                "Nothing was recorded at that point in time",
+            ));
+        }
         let temporary = tempfile::Builder::new()
             .prefix("zed-local-history-")
             .tempdir_in(parent)?;
@@ -1353,6 +1374,12 @@ impl Baseline {
         Some(observation)
     }
 
+    fn take(&mut self, path: &Path) -> Option<DiskObservation> {
+        let index = self.queue.iter().position(|waiting| waiting.path == path)?;
+        self.parked.remove(path);
+        self.queue.remove(index)
+    }
+
     fn is_empty(&self) -> bool {
         self.queue.is_empty()
     }
@@ -1369,7 +1396,8 @@ fn superseded(revision: &PendingRevision, queued: &VecDeque<HistoryCommand>) -> 
 
 /// Foreground commands never wait for parked observations, and a revision is
 /// dropped when a newer revision of the same file is already queued, so a slow
-/// disk cannot turn typing into a backlog.
+/// disk cannot turn typing into a backlog. The one exception keeps the order of
+/// a file's revisions: its parked disk state is written before an edit of it.
 fn next_command(
     foreground: &mut VecDeque<HistoryCommand>,
     baseline: &mut Baseline,
@@ -1381,6 +1409,13 @@ fn next_command(
             }
             Some(_) => {
                 let command = foreground.pop_front()?;
+                if let HistoryCommand::Record(revision) = &command
+                    && let Some(observation) = baseline.take(&revision.path)
+                {
+                    // The disk still holds what there was before this edit.
+                    foreground.push_front(command);
+                    return Some(HistoryCommand::Disk(observation));
+                }
                 match &command {
                     HistoryCommand::Record(revision) if superseded(revision, foreground) => {
                         continue;
@@ -1430,6 +1465,15 @@ fn observe_disk(history: &LocalHistory, observation: &DiskObservation) -> io::Re
     } else {
         history.record(path, &bytes, *timestamp_nanos)
     }
+}
+
+/// A leading UTF-8 byte order mark belongs to a file's encoding, not to its text. Zed keeps
+/// it apart from the text of a buffer, so a revision does too. Other bytes are left alone.
+fn without_byte_order_mark(bytes: &[u8]) -> &[u8] {
+    bytes
+        .strip_prefix([0xef, 0xbb, 0xbf].as_slice())
+        .filter(|rest| std::str::from_utf8(rest).is_ok())
+        .unwrap_or(bytes)
 }
 
 /// A failure caused by one path leaves the store usable; only a store failure is remembered.
@@ -1486,8 +1530,7 @@ fn run_command(history: &LocalHistory, command: HistoryCommand, failure: &mut Op
                 contents.as_bytes(),
                 revision.timestamp_nanos,
             ) {
-                log::error!("Failed to record local history: {error}");
-                *failure = Some(error);
+                report_path_failure(error, &revision.path, failure);
             }
         }
         HistoryCommand::Disk(observation) => {
@@ -2573,12 +2616,32 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let (_directory, writer, history) = temporary_writer();
         let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/project/latin-\xff"));
-        writer.record_disk_creation(odd);
+        writer.record_disk_creation(odd.clone());
+        writer.record(odd, snapshot("typed"));
         let label =
             futures::executor::block_on(writer.label(file("project"), "before refactor".into()))
                 .unwrap();
         assert_eq!(label.name, "before refactor");
         assert_eq!(history.labels(&file("project")).unwrap().len(), 1);
+        futures::executor::block_on(writer.flush()).unwrap();
+    }
+
+    #[test]
+    fn writer_records_the_disk_state_before_an_edit_of_the_same_file() {
+        let (_store, writer, history) = temporary_writer();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("typed");
+        std::fs::write(&path, b"on disk").unwrap();
+        // The worker cannot finish while the lock is held.
+        let lock = history.lock().unwrap();
+        writer.record_disk(path.clone());
+        writer.record(path.clone(), snapshot("typed"));
+        drop(lock);
+        futures::executor::block_on(writer.flush_all()).unwrap();
+        assert_eq!(
+            contents(&history, &path),
+            vec![b"on disk".to_vec(), b"typed".to_vec()]
+        );
     }
 
     #[test]
@@ -2637,9 +2700,74 @@ mod tests {
                 .record(&file("a"), format!("v{timestamp}").as_bytes(), timestamp)
                 .unwrap();
         }
+        history.put_label_at(&file("a"), "expired", 2).unwrap();
+        history.put_label_at(&file("a"), "kept", 8).unwrap();
         history.record(&file("b"), b"late", 10).unwrap();
-        assert_eq!(history.count_before(5).unwrap(), 2);
-        assert_eq!(history.prune_before(5).unwrap(), 2);
-        assert_eq!(history.count_before(5).unwrap(), 0);
+        assert_eq!(history.count_before(5).unwrap(), (2, 1));
+        assert_eq!(history.prune_before(5).unwrap(), 3);
+        assert_eq!(history.count_before(5).unwrap(), (0, 0));
+        assert_eq!(history.labels(&file("a")).unwrap()[0].name, "kept");
+    }
+
+    #[test]
+    fn retention_keeps_the_contents_of_a_deleted_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let path = file("gone");
+        history.record(&path, b"one", 1).unwrap();
+        history.record(&path, b"last", 2).unwrap();
+        history.record_deleted(&path, 3).unwrap();
+        assert_eq!(history.count_before(10).unwrap(), (1, 0));
+        assert_eq!(history.prune_before(10).unwrap(), 1);
+        let revisions = history.revisions(&path).unwrap();
+        assert_eq!(
+            revisions
+                .iter()
+                .map(|revision| revision.timestamp_nanos)
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert_eq!(revisions[0].read().unwrap(), b"last");
+        assert_eq!(
+            history.file_state_at(&path, 2).unwrap()[&path]
+                .read()
+                .unwrap(),
+            b"last"
+        );
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_not_part_of_a_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let mark = [0xef, 0xbb, 0xbf];
+        let path = file("text");
+        let mut with_mark = mark.to_vec();
+        with_mark.extend_from_slice(b"same text");
+        history.record(&path, &with_mark, 1).unwrap();
+        history.record(&path, b"same text", 2).unwrap();
+        assert_eq!(contents(&history, &path), vec![b"same text".to_vec()]);
+        // A file that is not text keeps its bytes.
+        let binary = [mark.as_slice(), &[0xff, 0x00][..]].concat();
+        history.record(&file("binary"), &binary, 3).unwrap();
+        assert_eq!(contents(&history, &file("binary")), vec![binary]);
+    }
+
+    #[test]
+    fn exporting_a_point_with_nothing_recorded_creates_no_folder() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let path = file("gone");
+        history.record_deleted(&path, 1).unwrap();
+        let states = history.file_state_at(&path, 1).unwrap();
+        let error = history
+            .export_states(&path, states, parent.path())
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Nothing was recorded at that point in time"
+        );
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
     }
 }
