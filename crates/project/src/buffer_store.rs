@@ -501,7 +501,7 @@ impl LocalBufferStore {
                     {
                         history.record_move(absolute.clone(), snapshot.absolutize(&entry.path));
                     }
-                    history.record_disk(absolute, true);
+                    history.record_disk_deletion(absolute);
                 } else if snapshot.entry_for_path(path).is_some_and(|entry| {
                     entry.is_file()
                         && !entry.is_ignored
@@ -512,7 +512,7 @@ impl LocalBufferStore {
                     if matches!(change, PathChange::Added) {
                         history.record_disk_creation(absolute);
                     } else if !open {
-                        history.record_disk(absolute, false);
+                        history.record_disk(absolute);
                     }
                 }
             }

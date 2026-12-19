@@ -47,7 +47,7 @@ The worker must never let typing wait behind a scan, must never park a deletion,
 - Produces: `pub const MAX_RECORDED_FILE_BYTES: u64`; `pub struct HistoryWriter` (now public) with `pub fn shared()`, `pub fn new(history: LocalHistory) -> io::Result<Self>`, `pub async fn flush(&self) -> io::Result<()>`, `pub async fn label(&self, scope: PathBuf, name: String) -> io::Result<HistoryLabel>`, `pub(crate) fn record(&self, path: PathBuf, snapshot: text::BufferSnapshot)`, `pub(crate) fn record_disk(&self, path: PathBuf)`, `pub(crate) fn record_disk_creation(&self, path: PathBuf)`, `pub(crate) fn record_disk_deletion(&self, path: PathBuf)`, `pub(crate) fn record_move(&self, from: PathBuf, to: PathBuf)`, `#[cfg(any(test, feature = "test-support"))] pub async fn flush_all(&self) -> io::Result<()>`.
 - Removes: `record_disk(path, deleted: bool)` (the two-argument form).
 
-- [ ] **Step 1: Add two test helpers to `mod tests`**
+- [x] **Step 1: Add two test helpers to `mod tests`**
 
 ```rust
     fn snapshot(text: &str) -> text::BufferSnapshot {
@@ -67,7 +67,7 @@ The worker must never let typing wait behind a scan, must never park a deletion,
     }
 ```
 
-- [ ] **Step 2: Write the failing tests**
+- [x] **Step 2: Write the failing tests**
 
 ```rust
     #[test]
@@ -186,7 +186,9 @@ The worker must never let typing wait behind a scan, must never park a deletion,
 
     #[test]
     fn writer_records_a_deletion_before_parked_observations() {
-        let (directory, writer, history) = temporary_writer();
+        // Observed files must live outside the store: the writer ignores its own root.
+        let (_store, writer, history) = temporary_writer();
+        let directory = tempfile::tempdir().unwrap();
         let victim = directory.path().join("victim");
         std::fs::write(&victim, b"victim").unwrap();
         writer.record_disk(victim.clone());
@@ -194,7 +196,7 @@ The worker must never let typing wait behind a scan, must never park a deletion,
         std::fs::remove_file(&victim).unwrap();
         // Enough parked observations to keep the worker busy after the reply.
         for index in 0..500 {
-            let observed = directory.path().join("observed-{index}");
+            let observed = directory.path().join(format!("observed-{index}"));
             std::fs::write(&observed, b"observed").unwrap();
             writer.record_disk(observed);
         }
@@ -247,14 +249,14 @@ The worker must never let typing wait behind a scan, must never park a deletion,
     }
 ```
 
-- [ ] **Step 3: Run the tests to verify they fail**
+- [x] **Step 3: Run the tests to verify they fail**
 
 Run: `STORAGE-TESTS`
 Expected: compile errors (`HistoryCommand::Drain`, `Baseline`, `DiskObservation`, `next_command`, `superseded`, `MAX_RECORDED_FILE_BYTES`, `record_disk_deletion` do not exist).
 
-- [ ] **Step 4: Replace the writer**
+- [x] **Step 4: Replace the writer**
 
-In `mod tests`, extend the imports with `use std::collections::VecDeque;` after `use super::*;`. At the top of the file extend `collections::BTreeMap` to `collections::{BTreeMap, HashSet, VecDeque}` and add `use util::ResultExt as _;` next to the existing `use` lines (match how `crates/project/src/buffer_store.rs` imports `ResultExt`).
+In `mod tests`, extend the imports with `use std::collections::VecDeque;` after `use super::*;`. At the top of the file extend `collections::BTreeMap` to `collections::{BTreeMap, HashSet, VecDeque}` and add `#[derive(Clone)]` to `pub struct LocalHistory`, because the tests and the view clone it.
 
 Replace everything from `struct PendingRevision` down to the end of `impl HistoryWriter` with:
 
@@ -348,9 +350,9 @@ fn superseded(revision: &PendingRevision, queued: &VecDeque<HistoryCommand>) -> 
         })
 }
 
-/// Foreground commands never wait for parked observations, and a revision is
-/// dropped when a newer revision of the same file is already queued, so a slow
-/// disk cannot turn typing into a backlog.
+/// Foreground commands never wait for parked observations. A revision that
+/// arrived while the worker was busy is dropped when a newer revision of the
+/// same file arrived after it, so a slow disk cannot turn typing into a backlog.
 fn next_command(
     foreground: &mut VecDeque<HistoryCommand>,
     baseline: &mut Baseline,
@@ -411,6 +413,28 @@ fn observe_disk(history: &LocalHistory, observation: &DiskObservation) -> io::Re
     }
 }
 
+/// The caller may have stopped waiting; that is not an error.
+fn reply<T>(done: oneshot::Sender<io::Result<T>>, result: io::Result<T>) {
+    if done.send(result).is_err() {
+        log::debug!("Local History reply was not collected");
+    }
+}
+
+fn serve(
+    history: &LocalHistory,
+    command: HistoryCommand,
+    failure: &mut Option<io::Error>,
+    last_prune: &mut Option<std::time::Instant>,
+) {
+    if last_prune.is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(86_400)) {
+        if let Err(error) = history.prune_expired() {
+            log::error!("Local history retention failed: {error}");
+        }
+        *last_prune = Some(std::time::Instant::now());
+    }
+    run_command(history, command, failure);
+}
+
 /// A failure caused by one path leaves the store usable; only a store failure is remembered.
 fn report_path_failure(error: io::Error, path: &Path, failure: &mut Option<io::Error>) {
     if error.kind() == io::ErrorKind::InvalidInput {
@@ -468,14 +492,14 @@ fn run_command(history: &LocalHistory, command: HistoryCommand, failure: &mut Op
                 ))),
                 None => history.put_label_at(&scope, &name, now_nanos()),
             };
-            done.send(result).log_err();
+            reply(done, result);
         }
         HistoryCommand::Flush(done) => {
-            done.send(failure.take().map_or(Ok(()), Err)).log_err();
+            reply(done, failure.take().map_or(Ok(()), Err));
         }
         #[cfg(any(test, feature = "test-support"))]
         HistoryCommand::Drain(done) => {
-            done.send(failure.take().map_or(Ok(()), Err)).log_err();
+            reply(done, failure.take().map_or(Ok(()), Err));
         }
     }
 }
@@ -508,22 +532,20 @@ impl HistoryWriter {
                 let mut foreground = VecDeque::new();
                 let mut baseline = Baseline::default();
                 while let Ok(command) = receiver.recv() {
-                    for command in std::iter::once(command).chain(receiver.try_iter()) {
+                    // The command that woke the worker is never superseded: a
+                    // revision is dropped only when it arrived while the worker was busy.
+                    match command {
+                        HistoryCommand::Disk(observation) => baseline.park(observation),
+                        command => serve(&history, command, &mut failure, &mut last_prune),
+                    }
+                    for command in receiver.try_iter() {
                         match command {
                             HistoryCommand::Disk(observation) => baseline.park(observation),
                             other => foreground.push_back(other),
                         }
                     }
                     while let Some(command) = next_command(&mut foreground, &mut baseline) {
-                        if last_prune.is_none_or(|last| {
-                            last.elapsed() >= std::time::Duration::from_secs(86_400)
-                        }) {
-                            if let Err(error) = history.prune_expired() {
-                                log::error!("Local history retention failed: {error}");
-                            }
-                            last_prune = Some(std::time::Instant::now());
-                        }
-                        run_command(&history, command, &mut failure);
+                        serve(&history, command, &mut failure, &mut last_prune);
                     }
                 }
             })?;
@@ -603,23 +625,23 @@ impl HistoryWriter {
 }
 ```
 
-- [ ] **Step 5: Update the two callers of the old two-argument `record_disk`**
+- [x] **Step 5: Update the two callers of the old two-argument `record_disk`**
 
 In `crates/project/src/buffer_store.rs`, in `local_worktree_entries_changed`: `history.record_disk(absolute, true);` becomes `history.record_disk_deletion(absolute);` and `history.record_disk(absolute, false)` becomes `history.record_disk(absolute)`.
 
 In the test `worker_records_closed_files_and_deletion_in_order`: `writer.record_disk(file.clone(), true);` becomes `writer.record_disk_deletion(file.clone());`, and both `writer.flush()` calls in that test become `writer.flush_all()`, because disk observations are parked now and only `flush_all` waits for them.
 
-- [ ] **Step 6: Run the tests**
+- [x] **Step 6: Run the tests**
 
 Run: `STORAGE-TESTS`
 Expected: all pass, including the eight new tests. If `writer_records_a_deletion_before_parked_observations` fails with the deletion missing, `Deleted` is being parked: check the `match command` in the worker loop.
 
-- [ ] **Step 7: Run the project crate**
+- [x] **Step 7: Run the project crate**
 
 Run: `PROJECT-TESTS`
 Expected: `test result: ok.` with 0 failed.
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 cargo fmt --all

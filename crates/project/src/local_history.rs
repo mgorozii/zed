@@ -6,7 +6,7 @@
 use futures::channel::oneshot;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet, VecDeque},
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -14,6 +14,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[derive(Clone)]
 pub struct LocalHistory {
     root: PathBuf,
 }
@@ -1250,194 +1251,366 @@ pub fn restore_fragment(
     Ok(result)
 }
 
+/// Largest file that is captured automatically. Checkpoints taken before a
+/// recovery are never skipped.
+pub const MAX_RECORDED_FILE_BYTES: u64 = 1024 * 1024;
+
 struct PendingRevision {
     path: PathBuf,
     snapshot: text::BufferSnapshot,
     timestamp_nanos: u128,
 }
 
+/// A file's contents as a worktree scan saw them on disk.
+struct DiskObservation {
+    path: PathBuf,
+    timestamp_nanos: u128,
+    created: bool,
+}
+
 enum HistoryCommand {
     Record(PendingRevision),
-    Disk(PathBuf, u128, bool, bool),
+    Disk(DiskObservation),
+    Deleted(PathBuf, u128),
     Label(PathBuf, String, oneshot::Sender<io::Result<HistoryLabel>>),
     Move(PathBuf, PathBuf),
     Flush(oneshot::Sender<io::Result<()>>),
+    /// Test support: replies once the parked observations are written too.
+    #[cfg(any(test, feature = "test-support"))]
+    Drain(oneshot::Sender<io::Result<()>>),
 }
 
-/// One FIFO writer per local buffer store. Disk I/O and text materialization
+impl HistoryCommand {
+    /// Its caller must see everything queued before it.
+    fn is_barrier(&self) -> bool {
+        match self {
+            Self::Flush(_) | Self::Label(..) => true,
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Drain(_) => true,
+            _ => false,
+        }
+    }
+
+    fn waits_for_baseline(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        if matches!(self, Self::Drain(_)) {
+            return true;
+        }
+        false
+    }
+}
+
+/// Disk observations wait here while a foreground command is pending.
+#[derive(Default)]
+struct Baseline {
+    parked: HashSet<PathBuf>,
+    queue: VecDeque<DiskObservation>,
+}
+
+impl Baseline {
+    fn park(&mut self, observation: DiskObservation) {
+        if self.parked.insert(observation.path.clone()) {
+            self.queue.push_back(observation);
+        } else if let Some(waiting) = self
+            .queue
+            .iter_mut()
+            .find(|waiting| waiting.path == observation.path)
+        {
+            *waiting = observation;
+        }
+    }
+
+    fn pop(&mut self) -> Option<DiskObservation> {
+        let observation = self.queue.pop_front()?;
+        self.parked.remove(&observation.path);
+        Some(observation)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+}
+
+fn superseded(revision: &PendingRevision, queued: &VecDeque<HistoryCommand>) -> bool {
+    queued
+        .iter()
+        .take_while(|command| !command.is_barrier())
+        .any(|command| {
+            matches!(command, HistoryCommand::Record(other) if other.path == revision.path)
+        })
+}
+
+/// Foreground commands never wait for parked observations, and a revision is
+/// dropped when a newer revision of the same file is already queued, so a slow
+/// disk cannot turn typing into a backlog.
+fn next_command(
+    foreground: &mut VecDeque<HistoryCommand>,
+    baseline: &mut Baseline,
+) -> Option<HistoryCommand> {
+    loop {
+        match foreground.front() {
+            Some(command) if command.waits_for_baseline() && !baseline.is_empty() => {
+                return baseline.pop().map(HistoryCommand::Disk);
+            }
+            Some(_) => {
+                let command = foreground.pop_front()?;
+                if matches!(&command, HistoryCommand::Record(revision) if superseded(revision, foreground))
+                {
+                    continue;
+                }
+                return Some(command);
+            }
+            None => return baseline.pop().map(HistoryCommand::Disk),
+        }
+    }
+}
+
+fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
+
+/// Err only when the store itself failed. A file that cannot be observed is skipped.
+fn observe_disk(history: &LocalHistory, observation: &DiskObservation) -> io::Result<()> {
+    let DiskObservation {
+        path,
+        timestamp_nanos,
+        created,
+    } = observation;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            log::warn!("Local History skipped {}: {error}", path.display());
+            return Ok(());
+        }
+    };
+    if !metadata.is_file() || metadata.len() > MAX_RECORDED_FILE_BYTES {
+        return Ok(());
+    }
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            log::warn!("Local History skipped {}: {error}", path.display());
+            return Ok(());
+        }
+    };
+    if *created {
+        history.record_created(path, &bytes, *timestamp_nanos)
+    } else {
+        history.record(path, &bytes, *timestamp_nanos)
+    }
+}
+
+/// A failure caused by one path leaves the store usable; only a store failure is remembered.
+fn report_path_failure(error: io::Error, path: &Path, failure: &mut Option<io::Error>) {
+    if error.kind() == io::ErrorKind::InvalidInput {
+        log::warn!("Local History skipped {}: {error}", path.display());
+    } else {
+        log::error!(
+            "Failed to record local history for {}: {error}",
+            path.display()
+        );
+        *failure = Some(error);
+    }
+}
+
+fn serve(
+    history: &LocalHistory,
+    command: HistoryCommand,
+    failure: &mut Option<io::Error>,
+    last_prune: &mut Option<std::time::Instant>,
+) {
+    if last_prune.is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(86_400)) {
+        if let Err(error) = history.prune_expired() {
+            log::error!("Local history retention failed: {error}");
+        }
+        *last_prune = Some(std::time::Instant::now());
+    }
+    run_command(history, command, failure);
+}
+
+/// The caller may have stopped waiting; that is not an error.
+fn reply<T>(done: oneshot::Sender<io::Result<T>>, result: io::Result<T>) {
+    if done.send(result).is_err() {
+        log::debug!("Local History reply was not collected");
+    }
+}
+
+fn run_command(history: &LocalHistory, command: HistoryCommand, failure: &mut Option<io::Error>) {
+    match command {
+        HistoryCommand::Record(revision) => {
+            // The snapshot knows its byte length, so large files are rejected
+            // before their text is materialized.
+            if revision.snapshot.len() as u64 > MAX_RECORDED_FILE_BYTES {
+                log::info!(
+                    "Local History does not track files larger than {MAX_RECORDED_FILE_BYTES} bytes: {}",
+                    revision.path.display()
+                );
+                return;
+            }
+            let contents = revision.snapshot.text_with_line_endings();
+            if let Err(error) = history.record(
+                &revision.path,
+                contents.as_bytes(),
+                revision.timestamp_nanos,
+            ) {
+                log::error!("Failed to record local history: {error}");
+                *failure = Some(error);
+            }
+        }
+        HistoryCommand::Disk(observation) => {
+            if let Err(error) = observe_disk(history, &observation) {
+                report_path_failure(error, &observation.path, failure);
+            }
+        }
+        HistoryCommand::Deleted(path, timestamp) => {
+            // A removed entry can also be a rename or a scan artifact.
+            if !path.exists()
+                && let Err(error) = history.record_deleted(&path, timestamp)
+            {
+                report_path_failure(error, &path, failure);
+            }
+        }
+        HistoryCommand::Move(from, to) => {
+            if let Err(error) = history.record_move_at(&from, &to, now_nanos()) {
+                report_path_failure(error, &from, failure);
+            }
+        }
+        HistoryCommand::Label(scope, name, done) => {
+            let result = match &failure {
+                Some(error) => Err(io::Error::other(format!(
+                    "earlier history write failed: {error}"
+                ))),
+                None => history.put_label_at(&scope, &name, now_nanos()),
+            };
+            reply(done, result);
+        }
+        HistoryCommand::Flush(done) => {
+            reply(done, failure.take().map_or(Ok(()), Err));
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        HistoryCommand::Drain(done) => {
+            reply(done, failure.take().map_or(Ok(()), Err));
+        }
+    }
+}
+
+/// One writer per local buffer store. Disk I/O and text materialization
 /// happen on the worker, never on the editor's UI thread.
 #[derive(Clone)]
-pub(crate) struct HistoryWriter {
+pub struct HistoryWriter {
     sender: mpsc::Sender<HistoryCommand>,
 }
 
 impl HistoryWriter {
-    pub(crate) fn shared() -> io::Result<Self> {
+    pub fn shared() -> io::Result<Self> {
         static WRITER: OnceLock<HistoryWriter> = OnceLock::new();
         if let Some(writer) = WRITER.get() {
             return Ok(writer.clone());
         }
         let writer = Self::new(LocalHistory::default_location())?;
-        let _ = WRITER.set(writer);
-        Ok(WRITER.get().expect("history writer initialized").clone())
+        // Another thread may have won the race. Either handle drives the same queue.
+        Ok(WRITER.get_or_init(|| writer).clone())
     }
 
-    pub(crate) fn new(history: LocalHistory) -> io::Result<Self> {
+    pub fn new(history: LocalHistory) -> io::Result<Self> {
         let (sender, receiver) = mpsc::channel::<HistoryCommand>();
         std::thread::Builder::new()
             .name("local-history".into())
             .spawn(move || {
                 let mut failure = None;
                 let mut last_prune = None::<std::time::Instant>;
+                let mut foreground = VecDeque::new();
+                let mut baseline = Baseline::default();
                 while let Ok(command) = receiver.recv() {
-                    if last_prune
-                        .is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(86_400))
-                    {
-                        if let Err(error) = history.prune_expired() {
-                            log::error!("Local history retention failed: {error}");
-                        }
-                        last_prune = Some(std::time::Instant::now());
-                    }
+                    // The command that woke the worker is never superseded: a
+                    // revision is dropped only when it arrived while the worker was busy.
                     match command {
-                        HistoryCommand::Record(revision) => {
-                            let contents = revision.snapshot.text_with_line_endings();
-                            if let Err(error) = history.record(
-                                &revision.path,
-                                contents.as_bytes(),
-                                revision.timestamp_nanos,
-                            ) {
-                                log::error!("Failed to record local history: {error}");
-                                failure = Some(error);
-                            }
+                        HistoryCommand::Disk(observation) => baseline.park(observation),
+                        command => serve(&history, command, &mut failure, &mut last_prune),
+                    }
+                    for command in receiver.try_iter() {
+                        match command {
+                            HistoryCommand::Disk(observation) => baseline.park(observation),
+                            other => foreground.push_back(other),
                         }
-                        HistoryCommand::Disk(path, timestamp, deleted, created) => {
-                            let result = if deleted {
-                                // A removed entry can also be a rename or a scan artifact.
-                                if path.exists() {
-                                    Ok(())
-                                } else {
-                                    history.record_deleted(&path, timestamp)
-                                }
-                            } else {
-                                match fs::symlink_metadata(&path) {
-                                    Ok(metadata) if metadata.is_file() => {
-                                        fs::read(&path).and_then(|bytes| {
-                                            if created {
-                                                history.record_created(&path, &bytes, timestamp)
-                                            } else {
-                                                history.record(&path, &bytes, timestamp)
-                                            }
-                                        })
-                                    }
-                                    Ok(_) => Ok(()),
-                                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                                    Err(error) => Err(error),
-                                }
-                            };
-                            if let Err(error) = result {
-                                log::error!("Failed to record filesystem history: {error}");
-                                failure = Some(error);
-                            }
-                        }
-                        HistoryCommand::Move(from, to) => {
-                            let timestamp = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_nanos();
-                            if let Err(error) = history.record_move_at(&from, &to, timestamp) {
-                                log::error!("Failed to record local history move: {error}");
-                                failure = Some(error);
-                            }
-                        }
-                        HistoryCommand::Label(scope, name, done) => {
-                            let result = if let Some(error) = &failure {
-                                Err(io::Error::other(format!(
-                                    "earlier history write failed: {error}"
-                                )))
-                            } else {
-                                let timestamp = SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_nanos();
-                                history.put_label_at(&scope, &name, timestamp)
-                            };
-                            let _ = done.send(result);
-                        }
-                        HistoryCommand::Flush(done) => {
-                            let _ = done.send(failure.take().map_or(Ok(()), Err));
-                        }
+                    }
+                    while let Some(command) = next_command(&mut foreground, &mut baseline) {
+                        serve(&history, command, &mut failure, &mut last_prune);
                     }
                 }
             })?;
         Ok(Self { sender })
     }
 
-    pub(crate) fn record(&self, path: PathBuf, snapshot: text::BufferSnapshot) {
-        let timestamp_nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        if self
-            .sender
-            .send(HistoryCommand::Record(PendingRevision {
-                path,
-                snapshot,
-                timestamp_nanos,
-            }))
-            .is_err()
-        {
+    fn send(&self, command: HistoryCommand) {
+        if self.sender.send(command).is_err() {
             log::error!("Local history worker has stopped");
         }
     }
 
-    pub(crate) fn record_disk(&self, path: PathBuf, deleted: bool) {
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        if self
-            .sender
-            .send(HistoryCommand::Disk(path, timestamp, deleted, false))
-            .is_err()
-        {
-            log::error!("Local history worker has stopped");
-        }
+    pub(crate) fn record(&self, path: PathBuf, snapshot: text::BufferSnapshot) {
+        self.send(HistoryCommand::Record(PendingRevision {
+            path,
+            snapshot,
+            timestamp_nanos: now_nanos(),
+        }));
+    }
+
+    pub(crate) fn record_disk(&self, path: PathBuf) {
+        self.send(HistoryCommand::Disk(DiskObservation {
+            path,
+            timestamp_nanos: now_nanos(),
+            created: false,
+        }));
     }
 
     pub(crate) fn record_disk_creation(&self, path: PathBuf) {
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        if self
-            .sender
-            .send(HistoryCommand::Disk(path, timestamp, false, true))
-            .is_err()
-        {
-            log::error!("Local history worker has stopped");
-        }
+        self.send(HistoryCommand::Disk(DiskObservation {
+            path,
+            timestamp_nanos: now_nanos(),
+            created: true,
+        }));
+    }
+
+    pub(crate) fn record_disk_deletion(&self, path: PathBuf) {
+        self.send(HistoryCommand::Deleted(path, now_nanos()));
     }
 
     pub(crate) fn record_move(&self, from: PathBuf, to: PathBuf) {
-        if self.sender.send(HistoryCommand::Move(from, to)).is_err() {
-            log::error!("Local history worker has stopped");
-        }
+        self.send(HistoryCommand::Move(from, to));
     }
 
-    async fn label(&self, scope: PathBuf, name: String) -> io::Result<HistoryLabel> {
+    async fn roundtrip(
+        &self,
+        make: impl FnOnce(oneshot::Sender<io::Result<()>>) -> HistoryCommand,
+    ) -> io::Result<()> {
         let (done, completion) = oneshot::channel();
         self.sender
-            .send(HistoryCommand::Label(scope, name, done))
+            .send(make(done))
             .map_err(|_| io::Error::other("local history worker has stopped"))?;
         completion
             .await
             .map_err(|_| io::Error::other("local history worker has stopped"))?
     }
 
-    pub(crate) async fn flush(&self) -> io::Result<()> {
+    /// Waits for everything queued before it, except parked disk observations.
+    pub async fn flush(&self) -> io::Result<()> {
+        self.roundtrip(HistoryCommand::Flush).await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn flush_all(&self) -> io::Result<()> {
+        self.roundtrip(HistoryCommand::Drain).await
+    }
+
+    pub async fn label(&self, scope: PathBuf, name: String) -> io::Result<HistoryLabel> {
         let (done, completion) = oneshot::channel();
         self.sender
-            .send(HistoryCommand::Flush(done))
+            .send(HistoryCommand::Label(scope, name, done))
             .map_err(|_| io::Error::other("local history worker has stopped"))?;
         completion
             .await
@@ -1752,11 +1925,11 @@ mod tests {
         let file = directory.path().join("closed");
         let writer = HistoryWriter::new(LocalHistory::new(root.clone())).unwrap();
         fs::write(&file, b"closed file").unwrap();
-        writer.record_disk(file.clone(), false);
-        futures::executor::block_on(writer.flush()).unwrap();
+        writer.record_disk(file.clone());
+        futures::executor::block_on(writer.flush_all()).unwrap();
         fs::remove_file(&file).unwrap();
-        writer.record_disk(file.clone(), true);
-        futures::executor::block_on(writer.flush()).unwrap();
+        writer.record_disk_deletion(file.clone());
+        futures::executor::block_on(writer.flush_all()).unwrap();
         let history = LocalHistory::new(root);
         let revisions = history.revisions(&file).unwrap();
         assert_eq!(revisions.len(), 2);
@@ -2188,5 +2361,189 @@ mod tests {
             );
         }
         assert_eq!(complete, historical);
+    }
+
+    fn snapshot(text: &str) -> text::BufferSnapshot {
+        text::Buffer::new(
+            text::ReplicaId::LOCAL,
+            text::BufferId::new(1).unwrap(),
+            text,
+        )
+        .into_snapshot()
+    }
+
+    fn temporary_writer() -> (tempfile::TempDir, HistoryWriter, LocalHistory) {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let writer = HistoryWriter::new(history.clone()).unwrap();
+        (directory, writer, history)
+    }
+
+    #[test]
+    fn foreground_commands_run_before_parked_observations() {
+        let mut foreground = VecDeque::from([
+            HistoryCommand::Record(PendingRevision {
+                path: file("typed"),
+                snapshot: snapshot("typed"),
+                timestamp_nanos: 1,
+            }),
+            HistoryCommand::Flush(oneshot::channel().0),
+        ]);
+        let mut baseline = Baseline::default();
+        baseline.park(DiskObservation {
+            path: file("observed"),
+            timestamp_nanos: 2,
+            created: false,
+        });
+        assert!(matches!(
+            next_command(&mut foreground, &mut baseline),
+            Some(HistoryCommand::Record(_))
+        ));
+        assert!(matches!(
+            next_command(&mut foreground, &mut baseline),
+            Some(HistoryCommand::Flush(_))
+        ));
+        assert!(matches!(
+            next_command(&mut foreground, &mut baseline),
+            Some(HistoryCommand::Disk(_))
+        ));
+        assert!(next_command(&mut foreground, &mut baseline).is_none());
+    }
+
+    #[test]
+    fn drain_waits_for_parked_observations() {
+        let mut foreground = VecDeque::from([HistoryCommand::Drain(oneshot::channel().0)]);
+        let mut baseline = Baseline::default();
+        baseline.park(DiskObservation {
+            path: file("observed"),
+            timestamp_nanos: 2,
+            created: false,
+        });
+        assert!(matches!(
+            next_command(&mut foreground, &mut baseline),
+            Some(HistoryCommand::Disk(_))
+        ));
+        assert!(matches!(
+            next_command(&mut foreground, &mut baseline),
+            Some(HistoryCommand::Drain(_))
+        ));
+    }
+
+    #[test]
+    fn parked_observations_of_one_path_are_kept_once() {
+        let mut baseline = Baseline::default();
+        for created in [false, true] {
+            baseline.park(DiskObservation {
+                path: file("observed"),
+                timestamp_nanos: 1,
+                created,
+            });
+        }
+        assert!(baseline.pop().unwrap().created);
+        assert!(baseline.is_empty());
+    }
+
+    #[test]
+    fn superseded_revisions_are_dropped_up_to_the_next_barrier() {
+        let revision = |path: &str, text: &str| {
+            HistoryCommand::Record(PendingRevision {
+                path: file(path),
+                snapshot: snapshot(text),
+                timestamp_nanos: 1,
+            })
+        };
+        let oldest = PendingRevision {
+            path: file("a"),
+            snapshot: snapshot("oldest"),
+            timestamp_nanos: 1,
+        };
+        let mut queued = VecDeque::from([
+            revision("a", "older"),
+            revision("b", "other file"),
+            revision("a", "newer"),
+        ]);
+        assert!(superseded(&oldest, &queued));
+        queued.push_front(HistoryCommand::Flush(oneshot::channel().0));
+        assert!(!superseded(&oldest, &queued));
+    }
+
+    #[test]
+    fn writer_keeps_only_the_newest_queued_revision_of_a_file() {
+        let (_directory, writer, history) = temporary_writer();
+        let path = file("typed");
+        // The worker cannot finish the first revision while the lock is held.
+        let lock = history.lock().unwrap();
+        for text in 0..50 {
+            writer.record(path.clone(), snapshot(&text.to_string()));
+        }
+        drop(lock);
+        futures::executor::block_on(writer.flush()).unwrap();
+        let recorded = contents(&history, &path);
+        assert!(recorded.len() <= 2, "{recorded:?}");
+        assert_eq!(recorded.last().unwrap(), b"49");
+    }
+
+    #[test]
+    fn writer_records_a_deletion_before_parked_observations() {
+        let (_store, writer, history) = temporary_writer();
+        let directory = tempfile::tempdir().unwrap();
+        let victim = directory.path().join("victim");
+        std::fs::write(&victim, b"victim").unwrap();
+        writer.record_disk(victim.clone());
+        futures::executor::block_on(writer.flush_all()).unwrap();
+        std::fs::remove_file(&victim).unwrap();
+        // Enough parked observations to keep the worker busy after the reply.
+        for index in 0..200 {
+            let observed = directory.path().join(format!("observed-{index}"));
+            std::fs::write(&observed, b"observed").unwrap();
+            writer.record_disk(observed);
+        }
+        writer.record_disk_deletion(victim.clone());
+        futures::executor::block_on(writer.flush()).unwrap();
+        assert!(
+            history
+                .revisions(&victim)
+                .unwrap()
+                .last()
+                .unwrap()
+                .is_deleted()
+        );
+        futures::executor::block_on(writer.flush_all()).unwrap();
+    }
+
+    #[test]
+    fn writer_skips_editor_revisions_above_the_size_cap() {
+        let (_directory, writer, history) = temporary_writer();
+        let path = file("large");
+        let large = "a".repeat(MAX_RECORDED_FILE_BYTES as usize + 1);
+        writer.record(path.clone(), snapshot(&large));
+        writer.record(path.clone(), snapshot("small"));
+        futures::executor::block_on(writer.flush()).unwrap();
+        assert_eq!(contents(&history, &path), vec![b"small".to_vec()]);
+    }
+
+    #[test]
+    fn writer_skips_disk_observations_above_the_size_cap() {
+        let (directory, writer, history) = temporary_writer();
+        let path = directory.path().join("large");
+        let large = vec![b'a'; MAX_RECORDED_FILE_BYTES as usize + 1];
+        std::fs::write(&path, large).unwrap();
+        writer.record_disk(path.clone());
+        futures::executor::block_on(writer.flush_all()).unwrap();
+        assert!(history.revisions(&path).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_cannot_be_recorded_does_not_break_labels() {
+        use std::os::unix::ffi::OsStrExt;
+        let (_directory, writer, history) = temporary_writer();
+        let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/project/latin-\xff"));
+        writer.record_disk_creation(odd);
+        let label =
+            futures::executor::block_on(writer.label(file("project"), "before refactor".into()))
+                .unwrap();
+        assert_eq!(label.name, "before refactor");
+        assert_eq!(history.labels(&file("project")).unwrap().len(), 1);
     }
 }
