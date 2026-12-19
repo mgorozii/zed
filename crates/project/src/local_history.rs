@@ -56,7 +56,7 @@ impl HistoryLabel {
     }
 }
 
-fn timestamp_label(timestamp: u128) -> String {
+pub fn timestamp_label(timestamp: u128) -> String {
     i128::try_from(timestamp)
         .ok()
         .and_then(|timestamp| time::OffsetDateTime::from_unix_timestamp_nanos(timestamp).ok())
