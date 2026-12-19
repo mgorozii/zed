@@ -1028,7 +1028,7 @@ Expected: all pass in about half a second (they took 9 seconds before).
 **Interfaces:**
 - Produces: `pub const DEFAULT_RETENTION_DAYS: u32 = 30`; `pub fn LocalHistory::count_before(&self, cutoff: u128) -> io::Result<usize>`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```rust
     #[test]
@@ -1058,12 +1058,12 @@ Expected: all pass in about half a second (they took 9 seconds before).
     }
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run: `STORAGE-TESTS retention_defaults` and `STORAGE-TESTS count_before`
 Expected: compile errors (`DEFAULT_RETENTION_DAYS`, `count_before` do not exist).
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 Add next to `MAX_RECORDED_FILE_BYTES`:
 
@@ -1094,12 +1094,12 @@ Add to `impl LocalHistory`, right after `prune_before`:
     }
 ```
 
-- [ ] **Step 4: Run the storage tests**
+- [x] **Step 4: Run the storage tests**
 
 Run: `STORAGE-TESTS`
 Expected: all pass. If an older test expected `None` from a fresh store, that expectation is wrong now: update it to `Some(DEFAULT_RETENTION_DAYS)`.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 cargo fmt --all

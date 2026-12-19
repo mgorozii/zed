@@ -507,7 +507,9 @@ impl LocalHistory {
                 .parse::<u32>()
                 .map(Some)
                 .map_err(io::Error::other),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Ok(Some(DEFAULT_RETENTION_DAYS))
+            }
             Err(error) => Err(error),
         }
     }
@@ -564,6 +566,16 @@ impl LocalHistory {
             Err(error) => return Err(error),
         }
         Ok(removed)
+    }
+
+    /// What `prune_before` would remove, for a confirmation.
+    pub fn count_before(&self, cutoff: u128) -> io::Result<usize> {
+        let _lock = self.lock()?;
+        let mut expired = 0;
+        for source in self.tracked_sources()? {
+            expired += self.expired_revisions(&source, cutoff)?.len();
+        }
+        Ok(expired)
     }
 
     pub fn prune_expired(&self) -> io::Result<usize> {
@@ -1282,6 +1294,9 @@ pub fn restore_fragment(
 /// Largest file that is captured automatically. Checkpoints taken before a
 /// recovery are never skipped.
 pub const MAX_RECORDED_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Days of history kept while `.retention` does not exist yet.
+pub const DEFAULT_RETENTION_DAYS: u32 = 30;
 
 struct PendingRevision {
     path: PathBuf,
@@ -2608,5 +2623,34 @@ mod tests {
         }
         assert_eq!(history.labels(&file("project")).unwrap()[0].name, "kept");
         assert_eq!(history.file_timeline(&path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn retention_defaults_to_thirty_days_unless_configured() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        assert_eq!(
+            history.retention_days().unwrap(),
+            Some(DEFAULT_RETENTION_DAYS)
+        );
+        history.set_retention_days(None).unwrap();
+        assert_eq!(history.retention_days().unwrap(), None);
+        history.set_retention_days(Some(0)).unwrap();
+        assert_eq!(history.retention_days().unwrap(), Some(0));
+    }
+
+    #[test]
+    fn count_before_matches_what_prune_before_removes() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        for timestamp in [1, 2, 3] {
+            history
+                .record(&file("a"), format!("v{timestamp}").as_bytes(), timestamp)
+                .unwrap();
+        }
+        history.record(&file("b"), b"late", 10).unwrap();
+        assert_eq!(history.count_before(5).unwrap(), 2);
+        assert_eq!(history.prune_before(5).unwrap(), 2);
+        assert_eq!(history.count_before(5).unwrap(), 0);
     }
 }
