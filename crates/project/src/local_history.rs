@@ -50,19 +50,7 @@ pub struct HistoryMove {
     pub timestamp_nanos: u128,
 }
 
-impl HistoryLabel {
-    pub fn timestamp_label(&self) -> String {
-        timestamp_label(self.timestamp_nanos)
-    }
-}
-
-pub fn timestamp_label(timestamp: u128) -> String {
-    i128::try_from(timestamp)
-        .ok()
-        .and_then(|timestamp| time::OffsetDateTime::from_unix_timestamp_nanos(timestamp).ok())
-        .map(|timestamp| timestamp.to_string())
-        .unwrap_or_else(|| timestamp.to_string())
-}
+impl HistoryLabel {}
 
 trait Timestamped: serde::de::DeserializeOwned {
     fn timestamp_nanos(&self) -> u128;
@@ -88,10 +76,6 @@ pub struct RecoveryPlan {
 }
 
 impl Revision {
-    pub fn timestamp_label(&self) -> String {
-        timestamp_label(self.timestamp_nanos)
-    }
-
     pub fn path(&self) -> &Path {
         &self.path
     }

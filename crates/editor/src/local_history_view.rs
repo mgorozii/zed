@@ -5,16 +5,16 @@ use crate::{
     display_map::{BlockPlacement, BlockProperties, BlockStyle, CustomBlockId},
 };
 use gpui::{
-    App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, Entity, PathPromptOptions,
-    PromptLevel, Render, TaskExt as _, TitlebarOptions, Window, WindowOptions, div, prelude::*,
-    uniform_list,
+    App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, Div, ElementId, Entity, Hsla,
+    PathPromptOptions, PromptLevel, Render, Stateful, TaskExt as _, TitlebarOptions, Window,
+    WindowOptions, div, prelude::*, uniform_list,
 };
 use language::{Buffer, Capability};
 use project::{
     Project, ProjectPath,
     local_history::{
-        HistoryHunk, HistoryLabel, HistoryWriter, LocalHistory, TimelineEntry, history_hunks,
-        history_patch, read_live_file, restore_fragment, save_history_patch,
+        HistoryHunk, HistoryLabel, HistoryWriter, LocalHistory, Revision, TimelineEntry,
+        history_hunks, history_patch, read_live_file, restore_fragment, save_history_patch,
         validate_recovery_target,
     },
 };
@@ -167,6 +167,39 @@ async fn put_history_label(
         .ok_or_else(|| std::io::Error::other("Local History is unavailable"))?
         .label(scope, name)
         .await
+}
+
+/// Local time the way the rest of Zed shows dates: "Today at …", "Yesterday at …",
+/// then date and time.
+fn time_label(timestamp_nanos: u128) -> String {
+    i128::try_from(timestamp_nanos)
+        .ok()
+        .and_then(|timestamp| time::OffsetDateTime::from_unix_timestamp_nanos(timestamp).ok())
+        .map(|timestamp| {
+            time_format::format_localized_timestamp(
+                timestamp,
+                time::OffsetDateTime::now_utc(),
+                time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC),
+                time_format::TimestampFormat::EnhancedAbsolute,
+            )
+        })
+        .unwrap_or_else(|| timestamp_nanos.to_string())
+}
+
+/// `time · path · marker`. The path is left out in a window about a single file.
+fn revision_label(revision: &Revision, relative: Option<&std::ffi::OsStr>) -> String {
+    let marker = if revision.is_deleted() {
+        " (deleted)"
+    } else if revision.is_created() {
+        " (created)"
+    } else {
+        ""
+    };
+    let time = time_label(revision.timestamp_nanos);
+    match relative {
+        Some(relative) => format!("{time} · {}{marker}", relative.to_string_lossy()),
+        None => format!("{time}{marker}"),
+    }
 }
 
 /// What a point-in-time restore would touch, decided before the user is asked.
@@ -976,72 +1009,65 @@ impl HistoryView {
         self.rows = rows.into_iter().map(|(_, row)| row).collect();
     }
 
+    /// One line of the timeline: the text is cut short, never wrapped.
+    fn timeline_row(
+        id: impl Into<ElementId>,
+        text: String,
+        selected: bool,
+        selection: Hsla,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .h(gpui::px(28.))
+            .px_2()
+            .py_1()
+            .cursor_pointer()
+            .overflow_hidden()
+            .when(selected, |this| this.bg(selection))
+            .child(Label::new(text).truncate())
+    }
+
     fn render_timeline_rows(
         &self,
         range: Range<usize>,
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
+        let selection = cx.theme().colors().element_selected;
         self.rows[range]
             .iter()
             .map(|row| match *row {
                 TimelineRow::Label(index) => {
                     let label = &self.labels[index];
                     let timestamp = label.timestamp_nanos;
-                    div()
-                        .id(("history-label", index))
-                        .h(gpui::px(48.))
-                        .p_1()
-                        .cursor_pointer()
-                        .overflow_hidden()
-                        .when(self.selected_label == Some(timestamp), |this| {
-                            this.bg(cx.theme().colors().element_selected)
-                        })
-                        .child(
-                            v_flex()
-                                .child(Label::new(format!("Label: {}", label.name)))
-                                .child(Label::new(label.timestamp_label())),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select_label(timestamp, window, cx)
-                        }))
-                        .into_any_element()
+                    let text = format!("{} · Label: {}", time_label(timestamp), label.name);
+                    Self::timeline_row(
+                        ("history-label", index),
+                        text,
+                        self.selected_label == Some(timestamp),
+                        selection,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_label(timestamp, window, cx)
+                    }))
+                    .into_any_element()
                 }
                 TimelineRow::Revision(index) => {
                     let entry = &self.entries[index];
-                    let name = entry
-                        .source
-                        .strip_prefix(&self.scope)
-                        .ok()
+                    let relative = (!self.file_scope)
+                        .then(|| entry.source.strip_prefix(&self.scope).ok())
+                        .flatten()
                         .filter(|path| !path.as_os_str().is_empty())
-                        .unwrap_or(&entry.source);
-                    div()
-                        .id(("revision", index))
-                        .h(gpui::px(48.))
-                        .p_1()
-                        .cursor_pointer()
-                        .overflow_hidden()
-                        .when(self.selected == Some(index), |this| {
-                            this.bg(cx.theme().colors().element_selected)
-                        })
-                        .child(
-                            v_flex()
-                                .child(Label::new(entry.revision.timestamp_label()))
-                                .child(Label::new(format!(
-                                    "{}{}",
-                                    name.display(),
-                                    if entry.revision.is_deleted() {
-                                        " (deleted)"
-                                    } else if entry.revision.is_created() {
-                                        " (created)"
-                                    } else {
-                                        ""
-                                    }
-                                ))),
-                        )
-                        .on_click(
-                            cx.listener(move |this, _, window, cx| this.select(index, window, cx)),
-                        )
-                        .into_any_element()
+                        .map(|path| path.as_os_str());
+                    Self::timeline_row(
+                        ("revision", index),
+                        revision_label(&entry.revision, relative),
+                        self.selected == Some(index),
+                        selection,
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.select(index, window, cx)),
+                    )
+                    .into_any_element()
                 }
             })
             .collect()
@@ -1637,7 +1663,7 @@ impl HistoryView {
                 }
                 let prompt = recovery_prompt(
                     &scope,
-                    &project::local_history::timestamp_label(timestamp),
+                    &time_label(timestamp),
                     files.len(),
                     &newer,
                     unknown,
@@ -1728,7 +1754,7 @@ impl HistoryView {
             || source.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
         );
-        let restored_time = preview.entry.revision.timestamp_label();
+        let restored_time = time_label(preview.entry.revision.timestamp_nanos);
         let deleted = preview.entry.revision.is_deleted();
         let (title, detail) = if deleted {
             (
@@ -2210,19 +2236,19 @@ mod tests {
         settle(&view, cx).await;
         in_view(&view, cx, |view, window, cx| view.select(0, window, cx));
         settle(&view, cx).await;
-        let restored_time_label = read_view(&view, cx, |view| {
+        let restored_time = time_label(read_view(&view, cx, |view| {
             view.preview
                 .as_ref()
                 .unwrap()
                 .entry
                 .revision
-                .timestamp_label()
-        });
+                .timestamp_nanos
+        }));
         in_view(&view, cx, |view, window, cx| view.restore(None, window, cx));
         cx.executor().run_until_parked();
         assert_eq!(
             cx.pending_prompt().map(|(title, _)| title),
-            Some(format!("Restore main.rs to {restored_time_label}?"))
+            Some(format!("Restore main.rs to {restored_time}?"))
         );
         cx.simulate_prompt_answer("Restore");
         settle(&view, cx).await;
@@ -2455,5 +2481,37 @@ mod tests {
             "Restored 1 file; 1 file could not be prepared and was kept: \
              /project/second.rs: not a regular file"
         );
+    }
+
+    #[test]
+    fn test_local_history_time_label_is_local_and_short() {
+        let now = now_nanos();
+        assert!(time_label(now).starts_with("Today at "));
+        assert!(time_label(now - 86_400 * 10u128.pow(9)).starts_with("Yesterday at "));
+        assert!(!time_label(now).contains("+00:00"));
+        assert_eq!(time_label(u128::MAX), u128::MAX.to_string());
+    }
+
+    #[test]
+    fn test_local_history_row_shows_the_path_relative_to_the_scope() {
+        let store = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(store.path().to_owned());
+        let path = PathBuf::from(if cfg!(windows) {
+            "C:\\src\\a\\mod.rs"
+        } else {
+            "/src/a/mod.rs"
+        });
+        history.record(&path, b"mod;\n", now_nanos()).unwrap();
+        let revision = history.revisions(&path).unwrap().remove(0);
+        let row = revision_label(&revision, Some(std::ffi::OsStr::new("a/mod.rs")));
+        assert!(row.ends_with(" · a/mod.rs"), "{row}");
+        let row = revision_label(&revision, None);
+        assert!(!row.contains(" · "), "{row}");
+
+        history.record_deleted(&path, now_nanos()).unwrap();
+        let revision = history.revisions(&path).unwrap().pop().unwrap();
+        assert!(revision.is_deleted());
+        let row = revision_label(&revision, Some(std::ffi::OsStr::new("a/mod.rs")));
+        assert!(row.ends_with(" · a/mod.rs (deleted)"), "{row}");
     }
 }

@@ -3023,7 +3023,7 @@ Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
 **Interfaces:**
 - Produces: `fn time_label(timestamp_nanos: u128) -> String`; `fn revision_label(revision: &Revision, relative: Option<&std::ffi::OsStr>) -> String`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```rust
     #[test]
@@ -3037,23 +3037,34 @@ Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
 
     #[test]
     fn test_local_history_row_shows_the_path_relative_to_the_scope() {
-        let harness_store = tempfile::tempdir().unwrap();
-        let history = LocalHistory::new(harness_store.path().to_owned());
-        let path = PathBuf::from(if cfg!(windows) { "C:\\src\\a\\mod.rs" } else { "/src/a/mod.rs" });
+        let store = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(store.path().to_owned());
+        let path = PathBuf::from(if cfg!(windows) {
+            "C:\\src\\a\\mod.rs"
+        } else {
+            "/src/a/mod.rs"
+        });
         history.record(&path, b"mod;\n", now_nanos()).unwrap();
         let revision = history.revisions(&path).unwrap().remove(0);
         let row = revision_label(&revision, Some(std::ffi::OsStr::new("a/mod.rs")));
-        assert!(row.ends_with(" · a/mod.rs"));
-        assert!(!revision_label(&revision, None).contains(" · "));
+        assert!(row.ends_with(" · a/mod.rs"), "{row}");
+        let row = revision_label(&revision, None);
+        assert!(!row.contains(" · "), "{row}");
+
+        history.record_deleted(&path, now_nanos()).unwrap();
+        let revision = history.revisions(&path).unwrap().pop().unwrap();
+        assert!(revision.is_deleted());
+        let row = revision_label(&revision, Some(std::ffi::OsStr::new("a/mod.rs")));
+        assert!(row.ends_with(" · a/mod.rs (deleted)"), "{row}");
     }
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run: `VIEW-TESTS test_local_history_time_label test_local_history_row_shows`
 Expected: compile errors (`time_label`, `revision_label` do not exist).
 
-- [ ] **Step 3: Add the dependencies and the two functions**
+- [x] **Step 3: Add the dependencies and the two functions**
 
 In `crates/editor/Cargo.toml` `[dependencies]` add:
 
@@ -3067,7 +3078,8 @@ Run once without `--locked` so `Cargo.lock` is updated: `cargo check -p gpui_pla
 Add `Revision` to the `project::local_history::{...}` imports and add above `impl HistoryView`:
 
 ```rust
-/// Local time the way the rest of Zed shows dates: "Today at …", "Yesterday at …", then date and time.
+/// Local time the way the rest of Zed shows dates: "Today at …", "Yesterday at …",
+/// then date and time.
 fn time_label(timestamp_nanos: u128) -> String {
     i128::try_from(timestamp_nanos)
         .ok()
@@ -3083,7 +3095,7 @@ fn time_label(timestamp_nanos: u128) -> String {
         .unwrap_or_else(|| timestamp_nanos.to_string())
 }
 
-/// `time · path · marker`; the path is left out for a window about a single file.
+/// `time · path · marker`. The path is left out in a window about a single file.
 fn revision_label(revision: &Revision, relative: Option<&std::ffi::OsStr>) -> String {
     let marker = if revision.is_deleted() {
         " (deleted)"
@@ -3100,51 +3112,88 @@ fn revision_label(revision: &Revision, relative: Option<&std::ffi::OsStr>) -> St
 }
 ```
 
-- [ ] **Step 4: Use them**
+- [x] **Step 4: Use them**
 
-In `render_timeline_rows`:
-
-1. Label row: height `gpui::px(28.)`, padding `.px_2().py_1()` instead of `.p_1()`, and a single child:
+Add `Div`, `ElementId`, `Hsla` and `Stateful` to the `gpui` imports and replace `render_timeline_rows` with a row helper and two short arms. Rows are 28px high, one line, cut short rather than wrapped:
 
 ```rust
-                        .child(
-                            Label::new(format!(
-                                "{} · Label: {}",
-                                time_label(timestamp),
-                                label.name
-                            ))
-                            .truncate(),
-                        )
-```
+    /// One line of the timeline: the text is cut short, never wrapped.
+    fn timeline_row(
+        id: impl Into<ElementId>,
+        text: String,
+        selected: bool,
+        selection: Hsla,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .h(gpui::px(28.))
+            .px_2()
+            .py_1()
+            .cursor_pointer()
+            .overflow_hidden()
+            .when(selected, |this| this.bg(selection))
+            .child(Label::new(text).truncate())
+    }
 
-2. Revision row: same height and padding, and:
-
-```rust
+    fn render_timeline_rows(
+        &self,
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        let selection = cx.theme().colors().element_selected;
+        self.rows[range]
+            .iter()
+            .map(|row| match *row {
+                TimelineRow::Label(index) => {
+                    let label = &self.labels[index];
+                    let timestamp = label.timestamp_nanos;
+                    let text = format!("{} · Label: {}", time_label(timestamp), label.name);
+                    Self::timeline_row(
+                        ("history-label", index),
+                        text,
+                        self.selected_label == Some(timestamp),
+                        selection,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_label(timestamp, window, cx)
+                    }))
+                    .into_any_element()
+                }
+                TimelineRow::Revision(index) => {
                     let entry = &self.entries[index];
-                    let relative = if self.file_scope {
-                        None
-                    } else {
-                        entry
-                            .source
-                            .strip_prefix(&self.scope)
-                            .ok()
-                            .filter(|path| !path.as_os_str().is_empty())
-                            .map(|path| path.as_os_str())
-                    };
+                    let relative = (!self.file_scope)
+                        .then(|| entry.source.strip_prefix(&self.scope).ok())
+                        .flatten()
+                        .filter(|path| !path.as_os_str().is_empty())
+                        .map(|path| path.as_os_str());
+                    Self::timeline_row(
+                        ("revision", index),
+                        revision_label(&entry.revision, relative),
+                        self.selected == Some(index),
+                        selection,
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.select(index, window, cx)),
+                    )
+                    .into_any_element()
+                }
+            })
+            .collect()
+    }
 ```
 
-with the single child `Label::new(revision_label(&entry.revision, relative)).truncate()`.
+Everywhere else in the file replace `preview.entry.revision.timestamp_label()` with `time_label(preview.entry.revision.timestamp_nanos)` and `project::local_history::timestamp_label(timestamp)` with `time_label(timestamp)`.
 
-Everywhere else in the file replace `entry.revision.timestamp_label()` and `preview.entry.revision.timestamp_label()` with `time_label(entry.revision.timestamp_nanos)` / `time_label(preview.entry.revision.timestamp_nanos)`, and `project::local_history::timestamp_label(timestamp)` in `restore_scope` with `time_label(timestamp)`.
+In `crates/project/src/local_history.rs` delete `HistoryLabel::timestamp_label`, `Revision::timestamp_label` and the free `fn timestamp_label` with its doc comment.
 
-In `crates/project/src/local_history.rs` delete `HistoryLabel::timestamp_label`, `Revision::timestamp_label`, the free `fn timestamp_label`, and the `time` import if nothing else in the file uses it (the compiler reports an unused import).
+`cx.theme().colors()` is a `ThemeColors`, not a `gpui::colors::Colors`, so the row helper takes the selection color itself.
 
-- [ ] **Step 5: Run the tests**
+- [x] **Step 5: Run the tests**
 
 Run: `VIEW-TESTS` and `STORAGE-TESTS`
 Expected: all pass.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 cargo fmt --all
