@@ -1153,7 +1153,7 @@ pub fn history_patch(
         result.push_str("deleted file mode 100644\n");
     }
     if old_text != new_text {
-        let patch = language::local_history_patch(old_text, new_text);
+        let patch = diffy::create_patch(old_text, new_text).to_string();
         let hunks = patch
             .splitn(3, '\n')
             .nth(2)

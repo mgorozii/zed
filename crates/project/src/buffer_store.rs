@@ -881,12 +881,23 @@ impl BufferStore {
     }
 
     /// Creates a buffer store, optionally retaining its buffers.
+    /// A test app context never reaches the user's store. A test that needs
+    /// history injects a writer with `set_local_history`.
     pub fn local(worktree_store: Entity<WorktreeStore>, cx: &mut Context<Self>) -> Self {
         let local_history = worktree_store
             .read(cx)
             .fs()
             .filter(|fs| !fs.is_fake())
+            .filter(|_| !cx.is_test())
             .and_then(|_| HistoryWriter::shared().log_err());
+        Self::local_with_history(worktree_store, local_history, cx)
+    }
+
+    fn local_with_history(
+        worktree_store: Entity<WorktreeStore>,
+        local_history: Option<HistoryWriter>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let history_quit_subscription = local_history.clone().map(|history| {
             cx.on_app_quit(move |_, _| {
                 let history = history.clone();
@@ -959,6 +970,49 @@ impl BufferStore {
         {
             history.record_move(from, to);
         }
+    }
+
+    /// Test support: give a local store its own history writer.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_local_history(&mut self, history: Option<HistoryWriter>) {
+        if let BufferStoreState::Local(local) = &mut self.state {
+            local.local_history = history;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn local_history(&self) -> Option<&HistoryWriter> {
+        match &self.state {
+            BufferStoreState::Local(local) => local.local_history.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn record_local_history(
+        buffer: &Entity<Buffer>,
+        history: &HistoryWriter,
+        cx: &mut Context<Self>,
+    ) {
+        buffer.update(cx, |buffer, cx| {
+            // Preview branches are not real edits to the underlying file.
+            if buffer.base_buffer().is_some() {
+                return;
+            }
+            let Some(file) = buffer.file() else {
+                return;
+            };
+            if file.is_private()
+                || matches!(
+                    file.disk_state(),
+                    DiskState::Deleted | DiskState::Historic { .. }
+                )
+            {
+                return;
+            }
+            if let Some(file) = file.as_local() {
+                history.record(file.abs_path(cx), buffer.text_snapshot());
+            }
+        });
     }
 
     fn as_local_mut(&mut self) -> Option<&mut LocalBufferStore> {
@@ -1146,28 +1200,9 @@ impl BufferStore {
         }
 
         if let BufferStoreState::Local(local) = &self.state
-            && let Some(history) = local.local_history.clone()
+            && let Some(history) = &local.local_history
         {
-            buffer_entity.update(cx, move |buffer, cx| {
-                // Preview branches are not real edits to the underlying file.
-                if buffer.base_buffer().is_none() {
-                    buffer.set_revision_observer(
-                        move |buffer, cx| {
-                            if let Some(file) = buffer.file()
-                                && !file.is_private()
-                                && !matches!(
-                                    file.disk_state(),
-                                    DiskState::Deleted | DiskState::Historic { .. }
-                                )
-                                && let Some(file) = file.as_local()
-                            {
-                                history.record(file.abs_path(cx), buffer.text_snapshot());
-                            }
-                        },
-                        cx,
-                    );
-                }
-            });
+            Self::record_local_history(&buffer_entity, history, cx);
         }
         cx.subscribe(&buffer_entity, Self::on_buffer_event).detach();
         cx.emit(BufferStoreEvent::BufferAdded(buffer_entity));
@@ -1297,6 +1332,17 @@ impl BufferStore {
         event: &BufferEvent,
         cx: &mut Context<Self>,
     ) {
+        if matches!(
+            event,
+            BufferEvent::Edited { .. }
+                | BufferEvent::Saved
+                | BufferEvent::Reloaded
+                | BufferEvent::FileHandleChanged
+        ) && let BufferStoreState::Local(local) = &self.state
+            && let Some(history) = &local.local_history
+        {
+            Self::record_local_history(&buffer, history, cx);
+        }
         match event {
             BufferEvent::FileHandleChanged => {
                 self.buffer_changed_file(buffer, cx);

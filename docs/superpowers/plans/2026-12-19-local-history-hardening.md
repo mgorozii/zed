@@ -1124,9 +1124,9 @@ Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
 
 **Interfaces:**
 - Consumes: `HistoryWriter::record`, `record_disk`, `record_disk_creation`, `record_disk_deletion` (Task 1).
-- Produces: `pub fn Project::test_with_local_history(root: &Path, history_root: PathBuf, cx: &mut AsyncApp) -> (Entity<Project>, LocalHistory, HistoryWriter)` under `#[cfg(any(test, feature = "test-support"))]`; `pub fn BufferStore::local_history(&self) -> Option<&HistoryWriter>` under the same attribute.
+- Produces: `pub async fn Project::test_with_local_history(root: &Path, history_root: PathBuf, cx: &mut gpui::TestAppContext) -> (Entity<Project>, LocalHistory, HistoryWriter)` under `#[cfg(any(test, feature = "test-support"))]`; `pub fn BufferStore::local_history(&self) -> Option<&HistoryWriter>` under the same attribute.
 
-- [ ] **Step 1: Write the failing capture tests**
+- [x] **Step 1: Write the failing capture tests**
 
 At the end of `mod tests` in `crates/project/src/project.rs`:
 
@@ -1136,85 +1136,108 @@ At the end of `mod tests` in `crates/project/src/project.rs`:
             .revisions(path)
             .unwrap()
             .iter()
+            .filter(|revision| !revision.is_deleted())
             .map(|revision| String::from_utf8(revision.read().unwrap()).unwrap())
             .collect()
     }
 
     #[gpui::test]
-    async fn test_local_history_is_off_unless_a_test_injects_it(cx: &mut TestAppContext) {
-        let fs = FakeFs::new(cx.executor());
-        let root = PathBuf::from(if cfg!(windows) { "C:\\project" } else { "/project" });
-        fs.insert_tree(&root, serde_json::json!({ "main.rs": "fn main() {}\n" }))
-            .await;
-        let project = Project::test(fs, [root.as_path()], cx).await;
-        assert!(cx.update(|cx| {
-            project.read(cx).buffer_store().read(cx).local_history()
-        })
-        .is_none());
+    async fn test_local_history_is_off_unless_a_test_injects_it(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("main.rs"), "fn main() {}\n").unwrap();
+        let project = Project::example([directory.path()], &mut cx.to_async()).await;
+        let captures = cx.update(|cx| {
+            project
+                .read(cx)
+                .buffer_store()
+                .read(cx)
+                .local_history()
+                .is_some()
+        });
+        assert!(!captures);
     }
 
     #[gpui::test]
-    async fn test_local_history_records_scanned_files_and_deletions(cx: &mut TestAppContext) {
+    async fn test_local_history_records_scanned_files_and_deletions(cx: &mut gpui::TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("project");
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("main.rs");
         std::fs::write(&path, "on disk\n").unwrap();
-        let (project, history, writer) = Project::test_with_local_history(
-            &root,
-            directory.path().join("history"),
-            cx,
-        )
-        .await;
-        assert!(cx.update(|cx| {
-            project.read(cx).buffer_store().read(cx).local_history()
-        })
-        .is_some());
+        let (project, history, writer) =
+            Project::test_with_local_history(&root, directory.path().join("history"), cx).await;
+        let captures = cx.update(|cx| {
+            project
+                .read(cx)
+                .buffer_store()
+                .read(cx)
+                .local_history()
+                .is_some()
+        });
+        assert!(captures);
         writer.flush_all().await.unwrap();
         assert_eq!(recorded(&history, &path), ["on disk\n"]);
 
         std::fs::remove_file(&path).unwrap();
-        let (worktree, relative_path) =
-            cx.update(|cx| project.read(cx).find_worktree(&path, cx)).unwrap();
-        let refreshed = worktree.update(cx, |worktree, _| {
+        let (worktree, relative_path) = cx
+            .update(|cx| project.read(cx).find_worktree(&path, cx))
+            .unwrap();
+        let mut refreshed = worktree.update(cx, |worktree, _| {
             worktree
                 .as_local()
                 .unwrap()
                 .refresh_entries_for_paths(vec![relative_path.clone()])
         });
-        refreshed.await;
+        use postage::stream::Stream as _;
+        refreshed.recv().await;
         writer.flush().await.unwrap();
-        assert!(history
-            .revisions(&path)
-            .unwrap()
-            .last()
-            .unwrap()
-            .is_deleted());
+        assert!(
+            history
+                .revisions(&path)
+                .unwrap()
+                .last()
+                .unwrap()
+                .is_deleted()
+        );
     }
 
     #[gpui::test]
-    async fn test_local_history_follows_buffer_events(cx: &mut TestAppContext) {
+    async fn test_local_history_follows_buffer_events(cx: &mut gpui::TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("project");
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("main.rs");
         std::fs::write(&path, "initial\n").unwrap();
-        let (project, history, writer) = Project::test_with_local_history(
-            &root,
-            directory.path().join("history"),
-            cx,
-        )
-        .await;
+        let (project, history, writer) =
+            Project::test_with_local_history(&root, directory.path().join("history"), cx).await;
         let buffer = project
-            .update(cx, |project, cx| project.open_abs_path(path.clone(), cx))
+            .update(cx, |project, cx| {
+                let (worktree, relative_path) = project.find_worktree(&path, cx).unwrap();
+                project.open_path(
+                    ProjectPath {
+                        worktree_id: worktree.read(cx).id(),
+                        path: relative_path,
+                    },
+                    cx,
+                )
+            })
             .await
-            .unwrap();
+            .unwrap()
+            .1;
         buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "edited ")], None, cx));
+        writer.flush().await.unwrap();
         buffer.update(cx, |buffer, cx| {
             buffer.finalize_last_transaction();
             assert!(buffer.undo(cx).is_some());
         });
+        writer.flush().await.unwrap();
         buffer.update(cx, |buffer, cx| assert!(buffer.redo(cx).is_some()));
+        writer.flush().await.unwrap();
         project
             .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
             .await
@@ -1222,21 +1245,27 @@ At the end of `mod tests` in `crates/project/src/project.rs`:
         writer.flush_all().await.unwrap();
         assert_eq!(
             recorded(&history, &path),
-            ["initial\n", "edited initial\n", "initial\n", "edited initial\n"]
+            [
+                "initial\n",
+                "edited initial\n",
+                "initial\n",
+                "edited initial\n"
+            ]
         );
     }
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run: `PROJECT-TESTS test_local_history`
 Expected: compile errors (`test_with_local_history`, `local_history` do not exist).
 
-- [ ] **Step 3: Give `BufferStore` an injectable writer**
+- [x] **Step 3: Give `BufferStore` an injectable writer**
 
 In `crates/project/src/buffer_store.rs`, replace the start of `local` (everything up to and including the `Self {` that builds the store) with two functions:
 
 ```rust
+    /// Creates a buffer store, optionally retaining its buffers.
     /// A test app context never reaches the user's store. A test that needs
     /// history injects a writer with `set_local_history`.
     pub fn local(worktree_store: Entity<WorktreeStore>, cx: &mut Context<Self>) -> Self {
@@ -1307,9 +1336,36 @@ Add next to `record_local_history_move`:
             _ => None,
         }
     }
+
+    fn record_local_history(
+        buffer: &Entity<Buffer>,
+        history: &HistoryWriter,
+        cx: &mut Context<Self>,
+    ) {
+        buffer.update(cx, |buffer, cx| {
+            // Preview branches are not real edits to the underlying file.
+            if buffer.base_buffer().is_some() {
+                return;
+            }
+            let Some(file) = buffer.file() else {
+                return;
+            };
+            if file.is_private()
+                || matches!(
+                    file.disk_state(),
+                    DiskState::Deleted | DiskState::Historic { .. }
+                )
+            {
+                return;
+            }
+            if let Some(file) = file.as_local() {
+                history.record(file.abs_path(cx), buffer.text_snapshot());
+            }
+        });
+    }
 ```
 
-- [ ] **Step 4: Record from `add_buffer` and from buffer events**
+- [x] **Step 4: Record from `add_buffer` and from buffer events**
 
 In `add_buffer`, replace the whole `if let BufferStoreState::Local(local) = &self.state && let Some(history) = local.local_history.clone() { buffer_entity.update(cx, move |buffer, cx| { ... }) }` block (the one that calls `set_revision_observer`) with:
 
@@ -1370,7 +1426,7 @@ Add to `impl BufferStore`:
 
 The order matters: the record runs before the existing `match`, because the `Reloaded` arm returns early when there is no downstream client.
 
-- [ ] **Step 5: Add the test constructor**
+- [x] **Step 5: Add the test constructor**
 
 In `crates/project/src/project.rs`, right after `Project::example`:
 
@@ -1381,17 +1437,25 @@ In `crates/project/src/project.rs`, right after `Project::example`:
     pub async fn test_with_local_history(
         root: &Path,
         history_root: PathBuf,
-        cx: &mut AsyncApp,
+        cx: &mut gpui::TestAppContext,
     ) -> (Entity<Project>, LocalHistory, HistoryWriter) {
-        let fs = RealFs::new(None, cx.background_executor().clone());
+        use clock::FakeSystemClock;
+
+        // The history writer runs on its own thread, which wakes test tasks.
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let fs = RealFs::new(None, cx.background_executor.clone());
         let history = LocalHistory::new(history_root);
         let writer = HistoryWriter::new(history.clone()).expect("local history writer");
+        let languages = LanguageRegistry::test(cx.executor());
+        let clock = Arc::new(FakeSystemClock::new());
+        let http_client = http_client::FakeHttpClient::with_404_response();
+        let client = cx.update(|cx| client::Client::new(clock, http_client.clone(), cx));
+        let user_store = cx.new(|cx| UserStore::new(client.clone(), cx));
         let project = cx.update(|cx| {
-            let languages = LanguageRegistry::test(cx.background_executor().clone());
-            let clock = Arc::new(clock::FakeSystemClock::new());
-            let http_client = http_client::FakeHttpClient::with_404_response();
-            let client = client::Client::new(clock, http_client.clone(), cx);
-            let user_store = cx.new(|cx| UserStore::new(client.clone(), cx));
             let project = Project::local(
                 client,
                 cx.new(|_| ManagedResourceStore::default()),
@@ -1406,13 +1470,13 @@ In `crates/project/src/project.rs`, right after `Project::example`:
                 cx,
             );
             let buffer_store = project.read(cx).buffer_store().clone();
-            buffer_store.update(cx, |store, _| {
-                store.set_local_history(Some(writer.clone()))
-            });
+            buffer_store.update(cx, |store, _| store.set_local_history(Some(writer.clone())));
             project
         });
         let (worktree, _): (Entity<Worktree>, _) = project
-            .update(cx, |project, cx| project.find_or_create_worktree(root, true, cx))
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(root, true, cx)
+            })
             .await
             .unwrap();
         worktree
@@ -1422,9 +1486,16 @@ In `crates/project/src/project.rs`, right after `Project::example`:
     }
 ```
 
-Add `local_history::HistoryWriter` and `LocalHistory` to the existing `use crate::local_history::...` line of `project.rs`, and make sure the tests module can see `FakeFs` and `TestAppContext` (it already uses them in other tests; otherwise add `use gpui::TestAppContext;` and `use fs::FakeFs;` inside the tests module).
+Add to `project.rs` next to the other `use` lines:
 
-- [ ] **Step 6: Remove the Local History API from `language`**
+```rust
+#[cfg(any(test, feature = "test-support"))]
+use local_history::{HistoryWriter, LocalHistory};
+```
+
+`test_with_local_history` installs a `SettingsStore` and calls `cx.executor().allow_parking()`: the writer runs on its own OS thread, and the deterministic test scheduler rejects wake-ups from other threads unless parking is allowed. Tests that call `Project::example` need both too.
+
+- [x] **Step 6: Remove the Local History API from `language`**
 
 In `crates/language/src/buffer.rs` delete: `type RevisionObserver`, the `revision_observer` field and its `None` initializer, `set_revision_observer`, `observe_revision`, the four `self.observe_revision(cx);` calls, and the test `test_revision_observer_captures_intermediate_edits`.
 
@@ -1434,15 +1505,19 @@ In `crates/project/src/local_history.rs`, in `history_patch`, replace `language:
 
 In `crates/project/Cargo.toml` `[dependencies]` add `diffy.workspace = true` and run once without `--locked` so `Cargo.lock` is updated: `cargo check -p gpui_platform -p project --features gpui_platform/runtime_shaders`.
 
-- [ ] **Step 7: Run the tests**
+- [x] **Step 7: Run the tests**
 
 Run: `PROJECT-TESTS`
-Expected: `test result: ok.` with the three new tests passing. If `test_local_history_records_scanned_files_and_deletions` does not see the deletion, the worktree refresh did not emit `RemovedEntries`: look at how `crates/worktree` tests call `refresh_entries_for_paths` and match it.
+Expected: `test result: ok.` with the three new tests passing.
+
+The tests flush between steps on purpose: revisions queued while the writer is busy coalesce into the newest one (Task 1), so an edit, an undo and a redo issued back to back leave one revision. With a flush in between, each one is kept.
+
+Check that the guard matters: delete `.filter(|_| !cx.is_test())`, run the first test with `HOME` pointing at an empty directory, and see `assertion failed: !captures`. Restore the guard.
 
 Run: `cargo test --locked -p gpui_platform -p language --features gpui_platform/runtime_shaders --lib`
 Expected: `test result: ok.` (one test fewer: the observer test is gone).
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 cargo fmt --all
