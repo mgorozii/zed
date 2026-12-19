@@ -3836,20 +3836,57 @@ Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
 ---
 ### Task 10: Refresh keeps what the user typed; states, retention and names are clear
 
+A refresh keeps the selected revision or checkpoint and the retention text the user typed. An empty history and a search without matches are named. A file above the cap is named in the timeline column. A retention change asks with the number of revisions it deletes and the date. Failures use the error color. The buttons read "Export snapshot to folder…", "Restore to this point in time…" (folders only) and "Restore selected file" or "Restore deleted file".
+
 **Files:**
-- Modify: `crates/editor/src/local_history_view.rs` (`HistoryView`, `refresh`, `configure_retention`, `render`, every place that sets an error status, new `empty_state_text`, tests)
+- Modify: `crates/editor/src/local_history_view.rs` (`HistoryView`, `refresh`, `select`, `configure_retention`, `render_toolbar`, `render_timeline`, `render_status`, new `empty_state_text`, `now_nanos`, tests)
 
 **Interfaces:**
-- Produces: `fn empty_state_text(file_scope: bool, query: &str) -> String`; fields `retention_loaded: bool`, `status_error: bool`, `above_cap: bool`; methods `set_status(status: impl Into<String>)` and `set_error(status: String)`.
+- Produces: `fn empty_state_text(file_scope: bool, query: &str) -> String`; `fn now_nanos() -> u128`; fields `status_error: bool`, `retention_loaded: bool`, `above_cap: bool`; methods `set_status(status: impl Into<String>)`, `set_error(status: impl Into<String>)`, `restore_selection(timestamp: Option<u128>, window, cx)`, `restores_deleted()`.
+- Consumes: `selected_timestamp()` (Task 8), `selection_load` (Task 9), `LocalHistory::count_before(cutoff)`, `MAX_RECORDED_FILE_BYTES`, `count(amount, singular, plural)` (Task 7).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
+
+```rust
+    fn retention_text(view: &Entity<HistoryView>, cx: &mut VisualTestContext) -> String {
+        cx.update(|_, cx| view.read(cx).retention_input.read(cx).text(cx))
+    }
+```
 
 ```rust
     #[test]
     fn test_local_history_empty_state_text() {
         assert_eq!(empty_state_text(true, ""), "No history for this file yet");
         assert_eq!(empty_state_text(false, ""), "No history recorded yet");
-        assert_eq!(empty_state_text(true, "fn main"), "No revision contains “fn main”");
+        assert_eq!(
+            empty_state_text(true, "fn main"),
+            "No revision contains “fn main”"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_local_history_reports_an_empty_history(cx: &mut TestAppContext) {
+        let harness = harness(cx).await;
+        let fresh = harness.path.parent().unwrap().join("fresh.rs");
+        let (view, cx) = open_view(&harness, fresh, true, cx);
+        settle(&view, cx).await;
+        read_view(&view, cx, |view| {
+            assert!(view.entries.is_empty());
+            assert_eq!(view.status, "No history for this file yet");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_local_history_reports_a_file_above_the_size_cap(cx: &mut TestAppContext) {
+        let harness = harness(cx).await;
+        let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        settle(&view, cx).await;
+        assert!(!read_view(&view, cx, |view| view.above_cap));
+        let large = harness.path.parent().unwrap().join("large.log");
+        std::fs::write(&large, vec![b'x'; MAX_RECORDED_FILE_BYTES as usize + 1]).unwrap();
+        let (view, cx) = open_view(&harness, large, true, cx);
+        settle(&view, cx).await;
+        assert!(read_view(&view, cx, |view| view.above_cap));
     }
 
     #[gpui::test]
@@ -3857,61 +3894,101 @@ Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
         cx: &mut TestAppContext,
     ) {
         let harness = harness(cx).await;
-        let base = now_nanos();
-        harness.history.record(&harness.path, b"one\n", base - 30).unwrap();
-        harness.history.record(&harness.path, b"two\n", base - 20).unwrap();
+        harness
+            .history
+            .record(&harness.path, b"two\n", now_nanos())
+            .unwrap();
         let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
-        cx.executor().run_until_parked();
-        assert_eq!(view.read(cx).retention_input.read(cx).text(cx), "30");
-        view.update(cx, |view, window, cx| {
+        settle(&view, cx).await;
+        assert_eq!(retention_text(&view, cx), "30");
+        in_view(&view, cx, |view, window, cx| {
             view.retention_input
                 .update(cx, |editor, cx| editor.set_text("77", window, cx));
             view.select(1, window, cx);
         });
-        cx.executor().run_until_parked();
-        view.update(cx, |view, window, cx| view.refresh(window, cx));
-        cx.executor().run_until_parked();
-        assert_eq!(view.read(cx).retention_input.read(cx).text(cx), "77");
-        assert_eq!(view.read(cx).selected, Some(1));
-        assert!(view.read(cx).status.starts_with("1 changes"));
+        settle(&view, cx).await;
+        in_view(&view, cx, |view, window, cx| view.refresh(window, cx));
+        settle(&view, cx).await;
+        assert_eq!(retention_text(&view, cx), "77");
+        read_view(&view, cx, |view| {
+            assert_eq!(view.selected, Some(1));
+            assert!(
+                view.status.ends_with(&harness.path.display().to_string()),
+                "{}",
+                view.status
+            );
+        });
     }
 
     #[gpui::test]
-    async fn test_local_history_reports_an_empty_history(cx: &mut TestAppContext) {
+    async fn test_local_history_retention_change_asks_before_it_deletes(cx: &mut TestAppContext) {
         let harness = harness(cx).await;
-        std::fs::remove_file(&harness.path).unwrap();
         let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        settle(&view, cx).await;
+        in_view(&view, cx, |view, window, cx| {
+            view.retention_input
+                .update(cx, |editor, cx| editor.set_text("7", window, cx));
+            view.configure_retention(window, cx);
+        });
+        settle_while(cx, |cx| !cx.has_pending_prompt()).await;
+        let (title, detail) = cx.pending_prompt().unwrap();
+        assert_eq!(
+            title,
+            "Change Local History retention for all local projects?"
+        );
+        assert!(
+            detail.starts_with("Keep 7 days? This deletes 0 revisions older than "),
+            "{detail}"
+        );
+        assert_eq!(harness.history.retention_days().unwrap(), Some(30));
+
+        cx.simulate_prompt_answer("Cancel");
+        settle(&view, cx).await;
+        assert_eq!(
+            read_view(&view, cx, |view| view.status.clone()),
+            "Retention change canceled"
+        );
+        assert_eq!(harness.history.retention_days().unwrap(), Some(30));
+
+        in_view(&view, cx, |view, window, cx| {
+            view.configure_retention(window, cx);
+        });
+        settle_while(cx, |cx| !cx.has_pending_prompt()).await;
+        cx.simulate_prompt_answer("Apply");
+        settle(&view, cx).await;
+        assert_eq!(harness.history.retention_days().unwrap(), Some(7));
+
+        in_view(&view, cx, |view, window, cx| {
+            view.retention_input
+                .update(cx, |editor, cx| editor.set_text("not a number", window, cx));
+            view.configure_retention(window, cx);
+        });
         cx.executor().run_until_parked();
-        assert_eq!(view.read(cx).status, "No history for this file yet");
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(
+            read_view(&view, cx, |view| view.status.clone()),
+            "Enter a number of days, or leave empty to keep every revision"
+        );
     }
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run: `VIEW-TESTS`
-Expected: the first test does not compile; the second fails because the retention text is back to "30" and the selection is `Some(0)`; the third fails with the status "0 recorded revisions".
+Expected: the tests do not compile because `empty_state_text` is not defined. With only that function added, `test_local_history_refresh_keeps_the_selection_and_the_retention_text` fails on the retention text ("30") and `test_local_history_reports_an_empty_history` fails on the status "0 recorded revisions".
 
-- [ ] **Step 3: Keep the selection and the typed retention**
+- [x] **Step 3: Keep the selection and the typed retention**
 
-Add the fields (`retention_loaded: false`, `status_error: false`, `above_cap: false` in `new`) and the helpers:
-
-```rust
-    fn set_status(&mut self, status: impl Into<String>) {
-        self.status = status.into();
-        self.status_error = false;
-    }
-
-    fn set_error(&mut self, status: String) {
-        self.status = status;
-        self.status_error = true;
-    }
-```
-
-Replace every `self.status = ...;` and `this.status = ...;` in `impl HistoryView` by `self.set_status(...)` / `this.set_status(...)`, except the arms that report an error (`Err(error) => ...`), which use `set_error(format!(...))`.
-
-Add:
+Add the fields to `HistoryView` and to `new` (`status_error: false`, `retention_loaded: false`, `above_cap: false`), the free functions and the status helpers:
 
 ```rust
+fn now_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
+
 fn empty_state_text(file_scope: bool, query: &str) -> String {
     if !query.is_empty() {
         format!("No revision contains “{query}”")
@@ -3922,48 +3999,110 @@ fn empty_state_text(file_scope: bool, query: &str) -> String {
     }
 }
 
-fn now_nanos() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos()
-}
+    fn set_status(&mut self, status: impl Into<String>) {
+        self.status = status.into();
+        self.status_error = false;
+    }
+
+    fn set_error(&mut self, status: impl Into<String>) {
+        self.status = status.into();
+        self.status_error = true;
+    }
+
+    /// Selects again what was selected before the list was reloaded, or the newest revision.
+    fn restore_selection(
+        &mut self,
+        timestamp: Option<u128>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let revision = timestamp.and_then(|timestamp| {
+            self.entries
+                .iter()
+                .position(|entry| entry.revision.timestamp_nanos == timestamp)
+        });
+        let label = timestamp.filter(|timestamp| {
+            self.labels
+                .iter()
+                .any(|label| label.timestamp_nanos == *timestamp)
+        });
+        match (revision, label) {
+            (Some(index), _) => self.select(index, window, cx),
+            (None, Some(timestamp)) => self.select_label(timestamp, window, cx),
+            (None, None) if !self.entries.is_empty() => self.select(0, window, cx),
+            (None, None) => {}
+        }
+    }
 ```
 
-In `refresh`:
+Replace every status assignment in `impl HistoryView` by `set_status` or, for a failure, `set_error`. The test module used to define its own `now_nanos`; it now uses the free function.
 
-1. before spawning, remember the selection:
-
-```rust
-        let selected_timestamp = self
-            .selected
-            .and_then(|index| self.entries.get(index))
-            .map(|entry| entry.revision.timestamp_nanos);
-```
-
-2. the background task also reports whether the file is above the cap. After `let labels = ...;` add:
+`refresh` remembers the selection, loads the retention text once, reports a file above the cap and selects again what was selected:
 
 ```rust
+    /// Reloads the list. What the user selected and typed is kept.
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.set_status("Loading history…");
+        let scope = self.scope.clone();
+        let scopes = self.scopes.clone();
+        let file_scope = self.file_scope;
+        let query = self.search_input.read(cx).text(cx);
+        let selected_timestamp = self.selected_timestamp();
+        let history = self.history.clone();
+        let writer = self.writer.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = async {
+                flush_history(writer.clone()).await?;
+                let history = history.clone();
+                let query = query.clone();
+                cx.background_spawn(async move {
+                    let mut entries = if file_scope {
+                        history.file_timeline(&scope)?
+                    } else {
+                        history.timeline_for_scopes(&scopes)?
+                    };
+                    if !query.is_empty() {
+                        let mut filtered = Vec::new();
+                        for entry in entries {
+                            if !entry.revision.is_deleted()
+                                && String::from_utf8(entry.revision.read()?)
+                                    .is_ok_and(|text| text.contains(&query))
+                            {
+                                filtered.push(entry);
+                            }
+                        }
+                        entries = filtered;
+                    }
+                    let labels = history
+                        .labels(&scope)?
+                        .into_iter()
+                        .filter(|label| {
+                            scopes.iter().any(|scope| {
+                                scope.starts_with(&label.scope) || label.scope.starts_with(scope)
+                            })
+                        })
+                        .collect();
                     let above_cap = file_scope
-                        && fs::metadata(&scope)
+                        && std::fs::metadata(&scope)
                             .is_ok_and(|metadata| metadata.len() > MAX_RECORDED_FILE_BYTES);
-```
-
-and return `(entries, labels, history.retention_days()?, above_cap)` with `Ok::<_, std::io::Error>`; add `use std::fs;` to the imports and `MAX_RECORDED_FILE_BYTES` to the `project::local_history` imports.
-
-3. the completion closure:
-
-```rust
+                    Ok::<_, std::io::Error>((entries, labels, history.retention_days()?, above_cap))
+                })
+                .await
+            }
+            .await;
+            this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
                     Ok((entries, labels, retention, above_cap)) => {
                         this.above_cap = above_cap;
                         if !this.retention_loaded {
-                            this.retention_input.update(cx, |editor, cx| {
-                                editor.set_text(
-                                    retention.map(|days| days.to_string()).unwrap_or_default(),
-                                    window,
-                                    cx,
-                                )
-                            });
+                            let text = retention.map(|days| days.to_string()).unwrap_or_default();
+                            this.retention_input
+                                .update(cx, |editor, cx| editor.set_text(text, window, cx));
                             this.retention_loaded = true;
                         }
                         this.entries = entries;
@@ -3973,50 +4112,87 @@ and return `(entries, labels, history.retention_days()?, above_cap)` with `Ok::<
                         this.selected_label = None;
                         this.compare_to = None;
                         this.preview = None;
+                        // A preview of the previous list may still be loading.
+                        this.selection_load += 1;
+                        let recorded = this.entries.len();
                         this.set_status(if this.entries.is_empty() {
                             empty_state_text(this.file_scope, &query)
                         } else {
-                            format!("{} recorded revisions", this.entries.len())
+                            format!("{recorded} recorded revisions")
                         });
-                        if !this.entries.is_empty() {
-                            let index = selected_timestamp
-                                .and_then(|timestamp| {
-                                    this.entries.iter().position(|entry| {
-                                        entry.revision.timestamp_nanos == timestamp
-                                    })
-                                })
-                                .unwrap_or(0);
-                            this.select(index, window, cx);
-                        } else if let Some(notice) = this.notice.take() {
-                            this.set_status(notice);
+                        if this.entries.is_empty() {
+                            if let Some(notice) = this.notice.take() {
+                                this.set_status(notice);
+                            }
+                        } else {
+                            this.restore_selection(selected_timestamp, window, cx);
                         }
                     }
+                    Err(error) => this.set_error(format!("History could not be loaded: {error}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
 ```
 
-- [ ] **Step 4: Retention asks with numbers and a date**
-
-Replace the body of `configure_retention` from `let confirmation = window.prompt(` to the end of the function with:
+An operation reports its outcome through `notice`. When the preview of the reloaded selection arrives, that message wins over the preview summary and over a preview error, because the path a folder recovery had to keep has no preview:
 
 ```rust
+                    Err(error) => match this.notice.take() {
+                        Some(notice) => this.set_status(notice),
+                        None => this.set_error(format!(
+                            "Text preview unavailable: {error}. \
+                             You can still export the recorded state."
+                        )),
+                    },
+                }
+```
+
+- [x] **Step 4: Retention asks with numbers and a date**
+
+```rust
+    fn configure_retention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let value = self.retention_input.read(cx).text(cx);
+        let days = if value.trim().is_empty() {
+            None
+        } else {
+            match value.trim().parse::<u32>() {
+                Ok(days) => Some(days),
+                Err(_) => {
+                    self.set_error("Enter a number of days, or leave empty to keep every revision");
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        self.busy = true;
+        self.set_status("Checking what the new retention would remove…");
         let history = self.history.clone();
         let writer = self.writer.clone();
-        self.busy = true;
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
+                let counted = history.clone();
                 let detail = cx
                     .background_spawn(async move {
                         Ok::<_, std::io::Error>(match days {
-                            None => "All available revisions will be kept.".to_owned(),
-                            Some(0) => {
-                                "Local History stops recording for all projects. Existing revisions are kept."
-                                    .to_owned()
-                            }
+                            None => "Every revision will be kept.".to_owned(),
+                            Some(0) => "Local History stops recording everywhere. \
+                                 Existing revisions are kept."
+                                .to_owned(),
                             Some(days) => {
                                 let cutoff = now_nanos()
                                     .saturating_sub(u128::from(days) * 86_400_000_000_000);
+                                let removed = counted.count_before(cutoff)?;
                                 format!(
-                                    "Keep {days} days? This deletes {} revisions older than {}.",
-                                    history.count_before(cutoff)?,
+                                    "Keep {days} days? This deletes {} older than {}.",
+                                    count(removed, "revision", "revisions"),
                                     time_label(cutoff)
                                 )
                             }
@@ -4058,25 +4234,12 @@ Replace the body of `configure_retention` from `let confirmation = window.prompt
         })
         .detach();
         cx.notify();
+    }
 ```
 
-Keep the lines before it that read and validate the input; change their status assignment to `self.set_error(...)` for the invalid number.
+- [x] **Step 5: Render the new states**
 
-- [ ] **Step 5: Render the new states**
-
-In `render`:
-
-1. The point-in-time buttons exist only for a folder:
-
-```rust
-                .child(Button::new("export", "Export snapshot to folder…").disabled(self.busy || !has_timestamp).on_click(cx.listener(|this, _, window, cx| this.export(window, cx))))
-                .when(!self.file_scope, |this| {
-                    this.child(Button::new("restore-scope", "Restore to this point in time…").disabled(self.busy || !has_timestamp).on_click(cx.listener(|this, _, window, cx| this.restore_scope(window, cx))))
-                })
-                .child(Button::new("revert", if self.restores_deleted() { "Restore deleted file" } else { "Restore selected file" }).disabled(!can_restore).on_click(cx.listener(|this, _, window, cx| this.restore(None, window, cx))))
-```
-
-with
+The toolbar shows the point-in-time restore for folders only and names the restore button after what it does:
 
 ```rust
     fn restores_deleted(&self) -> bool {
@@ -4084,37 +4247,105 @@ with
             .as_ref()
             .is_some_and(|preview| preview.entry.revision.is_deleted())
     }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = if self.scopes.len() == 1 {
+            format!("Local History · {}", self.scope.display())
+        } else {
+            format!("Local History · {} selected paths", self.scopes.len())
+        };
+        let has_timestamp = self.selected_timestamp().is_some();
+        let point_in_time = self.busy || !has_timestamp;
+        let restore = if self.restores_deleted() {
+            "Restore deleted file"
+        } else {
+            "Restore selected file"
+        };
+        h_flex()
+            .p_2()
+            .gap_2()
+            .child(Label::new(title))
+            .child(
+                Button::new("refresh", "Refresh")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
+            )
+            .child(
+                Button::new("export", "Export snapshot to folder…")
+                    .disabled(point_in_time)
+                    .on_click(cx.listener(|this, _, window, cx| this.export(window, cx))),
+            )
+            // For a single file it would do the same as restoring the selected revision.
+            .when(!self.file_scope, |this| {
+                this.child(
+                    Button::new("restore-scope", "Restore to this point in time…")
+                        .disabled(point_in_time)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.restore_scope(window, cx)),
+                        ),
+                )
+            })
+            .child(
+                Button::new("revert", restore)
+                    .disabled(!self.can_restore())
+                    .on_click(cx.listener(|this, _, window, cx| this.restore(None, window, cx))),
+            )
+    }
 ```
 
-2. The timeline column says when a file is too large to be tracked:
+The timeline column names a file above the cap, and the status line uses the error color for failures:
 
 ```rust
-                .child(v_flex().w(gpui::px(330.)).h_full().border_r_1().border_color(border)
-                    .child(Label::new("Revision timeline"))
-                    .when(self.above_cap, |this| {
-                        this.child(Label::new("This file is larger than 1 MiB, so new revisions are not recorded."))
-                    })
-                    .child(uniform_list(/* unchanged */).track_scroll(self.timeline_scroll.clone()).flex_1().min_h_0()))
+    fn render_timeline(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .w(gpui::px(330.))
+            .h_full()
+            .border_r_1()
+            .border_color(cx.theme().colors().border)
+            .child(Label::new("Revision timeline"))
+            .when(self.above_cap, |this| {
+                this.child(Label::new(
+                    "This file is larger than 1 MiB, so new revisions are not recorded.",
+                ))
+            })
+            .child(
+                uniform_list(
+                    "history-timeline",
+                    self.rows.len(),
+                    cx.processor(|this, range: Range<usize>, _, cx| {
+                        this.render_timeline_rows(range, cx)
+                    }),
+                )
+                .track_scroll(&self.timeline_scroll)
+                .flex_1()
+                .min_h_0(),
+            )
+    }
+
+    fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let color = if self.status_error {
+            theme.status().error
+        } else {
+            theme.colors().text
+        };
+        div()
+            .p_2()
+            .border_t_1()
+            .border_color(theme.colors().border)
+            .text_color(color)
+            .child(Label::new(self.status.clone()))
+    }
+}
+}
 ```
 
-3. The status line uses the error color for failures:
-
-```rust
-            .child(div().p_2().border_t_1().border_color(border).child(
-                Label::new(self.status.clone()).text_color(if self.status_error {
-                    cx.theme().colors().error
-                } else {
-                    cx.theme().colors().text
-                }),
-            ))
-```
-
-- [ ] **Step 6: Run the tests**
+- [x] **Step 6: Run the tests**
 
 Run: `VIEW-TESTS`
-Expected: all pass.
+Expected: 20 passed. Reverting `retention_loaded` or the remembered selection fails `test_local_history_refresh_keeps_the_selection_and_the_retention_text`.
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 cargo fmt --all
