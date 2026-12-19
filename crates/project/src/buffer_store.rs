@@ -481,23 +481,33 @@ impl LocalBufferStore {
     ) {
         let snapshot = worktree_handle.read(cx).snapshot();
         for (path, entry_id, change) in changes {
-            let history = this.as_local_mut().and_then(|local| local.local_history.clone());
+            let history = this
+                .as_local_mut()
+                .and_then(|local| local.local_history.clone());
             if let Some(history) = history {
-                let project_path = ProjectPath { worktree_id: snapshot.id(), path: path.clone() };
+                let project_path = ProjectPath {
+                    worktree_id: snapshot.id(),
+                    path: path.clone(),
+                };
                 let open = this.get_by_path(&project_path).is_some();
                 let absolute = snapshot.absolutize(path);
                 if matches!(change, PathChange::Removed) {
                     // Worktree entry IDs survive identifiable filesystem moves.
                     if let Some(entry) = snapshot.entry_for_id(*entry_id)
                         && entry.path != *path
-                        && !entry.is_private && !entry.is_external && !entry.is_ignored
+                        && !entry.is_private
+                        && !entry.is_external
+                        && !entry.is_ignored
                     {
                         history.record_move(absolute.clone(), snapshot.absolutize(&entry.path));
                     }
                     history.record_disk(absolute, true);
                 } else if snapshot.entry_for_path(path).is_some_and(|entry| {
-                    entry.is_file() && !entry.is_ignored && !entry.is_external
-                        && !entry.is_private && !entry.is_fifo
+                    entry.is_file()
+                        && !entry.is_ignored
+                        && !entry.is_external
+                        && !entry.is_private
+                        && !entry.is_fifo
                 }) {
                     if matches!(change, PathChange::Added) {
                         history.record_disk_creation(absolute);
@@ -939,7 +949,11 @@ impl BufferStore {
         }
     }
 
-    pub(crate) fn record_local_history_move(&self, from: std::path::PathBuf, to: std::path::PathBuf) {
+    pub(crate) fn record_local_history_move(
+        &self,
+        from: std::path::PathBuf,
+        to: std::path::PathBuf,
+    ) {
         if let BufferStoreState::Local(local) = &self.state
             && let Some(history) = &local.local_history
         {
@@ -1141,7 +1155,10 @@ impl BufferStore {
                         move |buffer, cx| {
                             if let Some(file) = buffer.file()
                                 && !file.is_private()
-                                && !matches!(file.disk_state(), DiskState::Deleted | DiskState::Historic { .. })
+                                && !matches!(
+                                    file.disk_state(),
+                                    DiskState::Deleted | DiskState::Historic { .. }
+                                )
                                 && let Some(file) = file.as_local()
                             {
                                 history.record(file.abs_path(cx), buffer.text_snapshot());

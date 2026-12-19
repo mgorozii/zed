@@ -2791,9 +2791,10 @@ impl Project {
             project
                 .update(cx, |project, cx| {
                     if project.is_local() {
-                        project.buffer_store.read(cx).record_local_history_move(
-                            old_abs_path.clone(), new_abs_path.clone(),
-                        );
+                        project
+                            .buffer_store
+                            .read(cx)
+                            .record_local_history_move(old_abs_path.clone(), new_abs_path.clone());
                     }
                     cx.emit(Event::EntryRenamed {
                         transaction,

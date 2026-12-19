@@ -71,9 +71,9 @@ mod cursor_animation;
 mod diagnostics;
 mod edit_prediction;
 mod input;
+pub mod local_history_view;
 mod markdown_actions;
 mod navigation;
-pub mod local_history_view;
 mod rewrap;
 mod selection;
 
@@ -9100,10 +9100,18 @@ impl Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(project) = self.project().cloned() else { return };
+        let Some(project) = self.project().cloned() else {
+            return;
+        };
         let Some(path) = self.active_buffer(cx).and_then(|buffer| {
-            buffer.read(cx).file()?.as_local().map(|file| file.abs_path(cx))
-        }) else { return };
+            buffer
+                .read(cx)
+                .file()?
+                .as_local()
+                .map(|file| file.abs_path(cx))
+        }) else {
+            return;
+        };
         local_history_view::open(path, project, cx);
     }
 
@@ -9114,12 +9122,17 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let Some(path) = self.active_buffer(cx).and_then(|buffer| {
-            buffer.read(cx).file()?.as_local().map(|file| file.abs_path(cx))
+            buffer
+                .read(cx)
+                .file()?
+                .as_local()
+                .map(|file| file.abs_path(cx))
         }) else {
             cx.propagate();
             return;
         };
-        let directory = project::local_history::LocalHistory::default_location().directory_for(&path);
+        let directory =
+            project::local_history::LocalHistory::default_location().directory_for(&path);
         cx.reveal_path(&directory);
     }
 

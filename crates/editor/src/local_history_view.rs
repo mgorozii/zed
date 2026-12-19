@@ -5,11 +5,17 @@ use crate::{
     display_map::{BlockPlacement, BlockProperties, BlockStyle, CustomBlockId},
 };
 use gpui::{
-    App, AppContext as _, ClipboardItem, Context, Entity, Render, PromptLevel, TaskExt as _,
-    Window, WindowOptions, TitlebarOptions, PathPromptOptions, div, uniform_list, prelude::*,
+    App, AppContext as _, ClipboardItem, Context, Entity, PathPromptOptions, PromptLevel, Render,
+    TaskExt as _, TitlebarOptions, Window, WindowOptions, div, prelude::*, uniform_list,
 };
 use language::{Buffer, Capability};
-use project::{Project, ProjectPath, local_history::{HistoryHunk, HistoryLabel, LocalHistory, TimelineEntry, history_hunks, history_patch, read_live_file, restore_fragment, save_history_patch, validate_recovery_target}};
+use project::{
+    Project, ProjectPath,
+    local_history::{
+        HistoryHunk, HistoryLabel, LocalHistory, TimelineEntry, history_hunks, history_patch,
+        read_live_file, restore_fragment, save_history_patch, validate_recovery_target,
+    },
+};
 use std::{ops::Range, path::PathBuf, sync::Arc};
 use ui::{Button, Label, prelude::*};
 
@@ -24,13 +30,26 @@ pub fn open_paths(paths: Vec<(PathBuf, bool)>, project: Entity<Project>, cx: &mu
     }
     let file_scope = paths.len() == 1 && paths[0].1;
     let scopes = paths.into_iter().map(|(path, _)| path).collect::<Vec<_>>();
-    let Some(scope) = scopes[0].ancestors().find(|ancestor| ancestor.is_absolute() && scopes.iter().all(|path| path.starts_with(ancestor))).map(|path| path.to_owned()) else {
+    let Some(scope) = scopes[0]
+        .ancestors()
+        .find(|ancestor| {
+            ancestor.is_absolute() && scopes.iter().all(|path| path.starts_with(ancestor))
+        })
+        .map(|path| path.to_owned())
+    else {
         // Different Windows volumes have no common ancestor. Open one window
         // per selection rather than silently dropping any of them.
         for scope in scopes {
-            let is_file = project.read(cx).find_worktree(&scope, cx).and_then(|(worktree, path)| {
-                worktree.read(cx).entry_for_path(&path).map(|entry| entry.is_file())
-            }).unwrap_or(true);
+            let is_file = project
+                .read(cx)
+                .find_worktree(&scope, cx)
+                .and_then(|(worktree, path)| {
+                    worktree
+                        .read(cx)
+                        .entry_for_path(&path)
+                        .map(|entry| entry.is_file())
+                })
+                .unwrap_or(true);
             open_paths(vec![(scope, is_file)], project.clone(), cx);
         }
         return;
@@ -51,11 +70,15 @@ pub fn open_paths(paths: Vec<(PathBuf, bool)>, project: Entity<Project>, cx: &mu
                 view
             })
         },
-    ).detach_and_log_err(cx);
+    )
+    .detach_and_log_err(cx);
 }
 
 #[derive(Clone, Copy)]
-enum TimelineRow { Revision(usize), Label(usize) }
+enum TimelineRow {
+    Revision(usize),
+    Label(usize),
+}
 
 struct HistoryDiffHighlight;
 
@@ -115,7 +138,14 @@ struct HistoryView {
 }
 
 impl HistoryView {
-    fn new(scope: PathBuf, scopes: Vec<PathBuf>, file_scope: bool, project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        scope: PathBuf,
+        scopes: Vec<PathBuf>,
+        file_scope: bool,
+        project: Entity<Project>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let this = Self {
             scope,
             scopes,
@@ -153,26 +183,44 @@ impl HistoryView {
             status: String::new(),
             busy: false,
         };
-        cx.subscribe_in(&this.old_editor, window, |this, editor, event, window, cx| {
-            if matches!(event, EditorEvent::ScrollPositionChanged { local: true, .. }) && !this.show_diff {
-                let position = editor.update(cx, |editor, cx| editor.scroll_position(cx));
-                this.current_editor.update(cx, |editor, cx| {
-                    let mut current = editor.scroll_position(cx);
-                    current.y = position.y;
-                    editor.set_scroll_position_internal(current, false, false, window, cx);
-                });
-            }
-        }).detach();
-        cx.subscribe_in(&this.current_editor, window, |this, editor, event, window, cx| {
-            if matches!(event, EditorEvent::ScrollPositionChanged { local: true, .. }) && !this.show_diff {
-                let position = editor.update(cx, |editor, cx| editor.scroll_position(cx));
-                this.old_editor.update(cx, |editor, cx| {
-                    let mut current = editor.scroll_position(cx);
-                    current.y = position.y;
-                    editor.set_scroll_position_internal(current, false, false, window, cx);
-                });
-            }
-        }).detach();
+        cx.subscribe_in(
+            &this.old_editor,
+            window,
+            |this, editor, event, window, cx| {
+                if matches!(
+                    event,
+                    EditorEvent::ScrollPositionChanged { local: true, .. }
+                ) && !this.show_diff
+                {
+                    let position = editor.update(cx, |editor, cx| editor.scroll_position(cx));
+                    this.current_editor.update(cx, |editor, cx| {
+                        let mut current = editor.scroll_position(cx);
+                        current.y = position.y;
+                        editor.set_scroll_position_internal(current, false, false, window, cx);
+                    });
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &this.current_editor,
+            window,
+            |this, editor, event, window, cx| {
+                if matches!(
+                    event,
+                    EditorEvent::ScrollPositionChanged { local: true, .. }
+                ) && !this.show_diff
+                {
+                    let position = editor.update(cx, |editor, cx| editor.scroll_position(cx));
+                    this.old_editor.update(cx, |editor, cx| {
+                        let mut current = editor.scroll_position(cx);
+                        current.y = position.y;
+                        editor.set_scroll_position_internal(current, false, false, window, cx);
+                    });
+                }
+            },
+        )
+        .detach();
         this
     }
 
@@ -186,12 +234,20 @@ impl HistoryView {
         })
     }
 
-    fn set_preview_text(editor: &Entity<Editor>, value: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_preview_text(
+        editor: &Entity<Editor>,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         editor.update(cx, |editor, cx| editor.set_text(value, window, cx));
     }
 
     fn clear_diff_blocks(&mut self, cx: &mut Context<Self>) {
-        for (editor, blocks) in [(&self.old_editor, &mut self.old_blocks), (&self.current_editor, &mut self.current_blocks)] {
+        for (editor, blocks) in [
+            (&self.old_editor, &mut self.old_blocks),
+            (&self.current_editor, &mut self.current_blocks),
+        ] {
             let ids = blocks.drain(..).collect();
             editor.update(cx, |editor, cx| {
                 editor.remove_blocks(ids, None, cx);
@@ -200,7 +256,15 @@ impl HistoryView {
         }
     }
 
-    fn show_hunks(&mut self, old_text: &str, current_text: &str, hunks: &[HistoryHunk], allow_restore: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_hunks(
+        &mut self,
+        old_text: &str,
+        current_text: &str,
+        hunks: &[HistoryHunk],
+        allow_restore: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.clear_diff_blocks(cx);
         let view = cx.weak_entity();
         for (historical, editor, blocks) in [
@@ -212,16 +276,30 @@ impl HistoryView {
                 let mut properties = Vec::new();
                 for (index, hunk) in hunks.iter().enumerate() {
                     let (rows, bytes, other_rows, content) = if historical {
-                        (&hunk.historical_rows, &hunk.historical_bytes, &hunk.current_rows, old_text)
+                        (
+                            &hunk.historical_rows,
+                            &hunk.historical_bytes,
+                            &hunk.current_rows,
+                            old_text,
+                        )
                     } else {
-                        (&hunk.current_rows, &hunk.current_bytes, &hunk.historical_rows, current_text)
+                        (
+                            &hunk.current_rows,
+                            &hunk.current_bytes,
+                            &hunk.historical_rows,
+                            current_text,
+                        )
                     };
                     let start = snapshot.anchor_before(MultiBufferOffset(bytes.start));
                     let end = snapshot.anchor_after(MultiBufferOffset(bytes.end));
                     if !bytes.is_empty() {
                         editor.highlight_rows::<HistoryDiffHighlight>(
                             start..end,
-                            if historical { |cx| cx.theme().status().deleted_background } else { |cx| cx.theme().status().created_background },
+                            if historical {
+                                |cx| cx.theme().status().deleted_background
+                            } else {
+                                |cx| cx.theme().status().created_background
+                            },
                             RowHighlightOptions::default(),
                             cx,
                         );
@@ -230,7 +308,10 @@ impl HistoryView {
                     // or introduces synthetic characters into clipboard selections.
                     let placement = |offset: usize| {
                         let anchor = snapshot.anchor_before(MultiBufferOffset(offset));
-                        if offset == content.len() && !content.is_empty() && !content.ends_with('\n') {
+                        if offset == content.len()
+                            && !content.is_empty()
+                            && !content.ends_with('\n')
+                        {
                             BlockPlacement::Below(anchor)
                         } else {
                             BlockPlacement::Above(anchor)
@@ -244,19 +325,33 @@ impl HistoryView {
                         priority: 0,
                         render: Arc::new(move |block_cx| {
                             let weak = weak.clone();
-                            h_flex().size_full().gap_1().px_1()
-                                .bg(block_cx.app.theme().colors().editor_highlighted_line_background)
+                            h_flex()
+                                .size_full()
+                                .gap_1()
+                                .px_1()
+                                .bg(block_cx
+                                    .app
+                                    .theme()
+                                    .colors()
+                                    .editor_highlighted_line_background)
                                 .child(Label::new(format!("Change {}", index + 1)))
                                 .when(historical && allow_restore, |row| {
-                                    row.child(Button::new(("inline-restore", index), "Restore →")
-                                        .on_click(move |_, window, cx| {
-                                            weak.update(cx, |this, cx| this.restore(Some(index), window, cx)).ok();
-                                        }))
+                                    row.child(
+                                        Button::new(("inline-restore", index), "Restore →")
+                                            .on_click(move |_, window, cx| {
+                                                weak.update(cx, |this, cx| {
+                                                    this.restore(Some(index), window, cx)
+                                                })
+                                                .ok();
+                                            }),
+                                    )
                                 })
                                 .into_any_element()
                         }),
                     });
-                    let difference = other_rows.end.saturating_sub(other_rows.start)
+                    let difference = other_rows
+                        .end
+                        .saturating_sub(other_rows.start)
                         .saturating_sub(rows.end.saturating_sub(rows.start));
                     if difference > 0 {
                         properties.push(BlockProperties {
@@ -265,7 +360,14 @@ impl HistoryView {
                             style: BlockStyle::Fixed,
                             priority: 1,
                             render: Arc::new(|block_cx| {
-                                div().size_full().bg(block_cx.app.theme().colors().editor_highlighted_line_background).into_any_element()
+                                div()
+                                    .size_full()
+                                    .bg(block_cx
+                                        .app
+                                        .theme()
+                                        .colors()
+                                        .editor_highlighted_line_background)
+                                    .into_any_element()
                             }),
                         });
                     }
@@ -278,46 +380,105 @@ impl HistoryView {
     }
 
     fn rebuild_rows(&mut self) {
-        let mut rows = self.entries.iter().enumerate().map(|(index, entry)| (entry.revision.timestamp_nanos, TimelineRow::Revision(index)))
-            .chain(self.labels.iter().enumerate().map(|(index, label)| (label.timestamp_nanos, TimelineRow::Label(index))))
+        let mut rows = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (entry.revision.timestamp_nanos, TimelineRow::Revision(index)))
+            .chain(
+                self.labels
+                    .iter()
+                    .enumerate()
+                    .map(|(index, label)| (label.timestamp_nanos, TimelineRow::Label(index))),
+            )
             .collect::<Vec<_>>();
         rows.sort_unstable_by_key(|(timestamp, _)| std::cmp::Reverse(*timestamp));
         self.rows = rows.into_iter().map(|(_, row)| row).collect();
     }
 
-    fn render_timeline_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
-        self.rows[range].iter().map(|row| match *row {
-            TimelineRow::Label(index) => {
-                let label = &self.labels[index];
-                let timestamp = label.timestamp_nanos;
-                div().id(("history-label", index)).h(gpui::px(48.)).p_1().cursor_pointer().overflow_hidden()
-                    .when(self.selected_label == Some(timestamp), |this| this.bg(cx.theme().colors().element_selected))
-                    .child(v_flex().child(Label::new(format!("Label: {}", label.name))).child(Label::new(label.timestamp_label())))
-                    .on_click(cx.listener(move |this, _, window, cx| this.select_label(timestamp, window, cx)))
-                    .into_any_element()
-            }
-            TimelineRow::Revision(index) => {
-                let entry = &self.entries[index];
-                let name = entry.source.strip_prefix(&self.scope).ok()
-                    .filter(|path| !path.as_os_str().is_empty())
-                    .unwrap_or(&entry.source);
-                div().id(("revision", index)).h(gpui::px(48.)).p_1().cursor_pointer().overflow_hidden()
-                    .when(self.selected == Some(index), |this| this.bg(cx.theme().colors().element_selected))
-                    .child(v_flex()
-                        .child(Label::new(entry.revision.timestamp_label()))
-                        .child(Label::new(format!("{}{}", name.display(), if entry.revision.is_deleted() { " (deleted)" } else if entry.revision.is_created() { " (created)" } else { "" }))))
-                    .on_click(cx.listener(move |this, _, window, cx| this.select(index, window, cx)))
-                    .into_any_element()
-            }
-        }).collect()
+    fn render_timeline_rows(
+        &self,
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        self.rows[range]
+            .iter()
+            .map(|row| match *row {
+                TimelineRow::Label(index) => {
+                    let label = &self.labels[index];
+                    let timestamp = label.timestamp_nanos;
+                    div()
+                        .id(("history-label", index))
+                        .h(gpui::px(48.))
+                        .p_1()
+                        .cursor_pointer()
+                        .overflow_hidden()
+                        .when(self.selected_label == Some(timestamp), |this| {
+                            this.bg(cx.theme().colors().element_selected)
+                        })
+                        .child(
+                            v_flex()
+                                .child(Label::new(format!("Label: {}", label.name)))
+                                .child(Label::new(label.timestamp_label())),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_label(timestamp, window, cx)
+                        }))
+                        .into_any_element()
+                }
+                TimelineRow::Revision(index) => {
+                    let entry = &self.entries[index];
+                    let name = entry
+                        .source
+                        .strip_prefix(&self.scope)
+                        .ok()
+                        .filter(|path| !path.as_os_str().is_empty())
+                        .unwrap_or(&entry.source);
+                    div()
+                        .id(("revision", index))
+                        .h(gpui::px(48.))
+                        .p_1()
+                        .cursor_pointer()
+                        .overflow_hidden()
+                        .when(self.selected == Some(index), |this| {
+                            this.bg(cx.theme().colors().element_selected)
+                        })
+                        .child(
+                            v_flex()
+                                .child(Label::new(entry.revision.timestamp_label()))
+                                .child(Label::new(format!(
+                                    "{}{}",
+                                    name.display(),
+                                    if entry.revision.is_deleted() {
+                                        " (deleted)"
+                                    } else if entry.revision.is_created() {
+                                        " (created)"
+                                    } else {
+                                        ""
+                                    }
+                                ))),
+                        )
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.select(index, window, cx)),
+                        )
+                        .into_any_element()
+                }
+            })
+            .collect()
     }
 
     fn selected_timestamp(&self) -> Option<u128> {
-        self.selected_label.or_else(|| self.selected.and_then(|index| self.entries.get(index)).map(|entry| entry.revision.timestamp_nanos))
+        self.selected_label.or_else(|| {
+            self.selected
+                .and_then(|index| self.entries.get(index))
+                .map(|entry| entry.revision.timestamp_nanos)
+        })
     }
 
     fn put_label(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy { return; }
+        if self.busy {
+            return;
+        }
         let name = self.label_input.read(cx).text(cx);
         if name.trim().is_empty() {
             self.status = "Enter a checkpoint name".into();
@@ -333,19 +494,24 @@ impl HistoryView {
                 this.busy = false;
                 match result {
                     Ok(_) => {
-                        this.label_input.update(cx, |editor, cx| editor.set_text("", window, cx));
+                        this.label_input
+                            .update(cx, |editor, cx| editor.set_text("", window, cx));
                         this.refresh(window, cx);
                     }
                     Err(error) => this.status = format!("Could not save checkpoint: {error}"),
                 }
                 cx.notify();
-            }).ok();
-        }).detach();
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
     fn select_label(&mut self, timestamp: u128, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy { return; }
+        if self.busy {
+            return;
+        }
         self.selected = None;
         self.selected_label = Some(timestamp);
         self.compare_to = None;
@@ -354,12 +520,15 @@ impl HistoryView {
         for editor in [&self.old_editor, &self.current_editor, &self.diff_editor] {
             Self::set_preview_text(editor, String::new(), window, cx);
         }
-        self.status = "Checkpoint selected. Recover or export the recorded state at this timestamp.".into();
+        self.status =
+            "Checkpoint selected. Recover or export the recorded state at this timestamp.".into();
         cx.notify();
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy { return; }
+        if self.busy {
+            return;
+        }
         self.busy = true;
         self.status = "Loading history…".into();
         let scope = self.scope.clone();
@@ -371,25 +540,48 @@ impl HistoryView {
                 LocalHistory::flush_pending().await?;
                 cx.background_spawn(async move {
                     let history = LocalHistory::default_location();
-                    let mut entries = if file_scope { history.file_timeline(&scope)? } else { history.timeline_for_scopes(&scopes)? };
+                    let mut entries = if file_scope {
+                        history.file_timeline(&scope)?
+                    } else {
+                        history.timeline_for_scopes(&scopes)?
+                    };
                     if !query.is_empty() {
                         let mut filtered = Vec::new();
                         for entry in entries {
-                            if !entry.revision.is_deleted() && String::from_utf8(entry.revision.read()?).is_ok_and(|text| text.contains(&query)) {
+                            if !entry.revision.is_deleted()
+                                && String::from_utf8(entry.revision.read()?)
+                                    .is_ok_and(|text| text.contains(&query))
+                            {
                                 filtered.push(entry);
                             }
                         }
                         entries = filtered;
                     }
-                    let labels = history.labels(&scope)?.into_iter().filter(|label| scopes.iter().any(|scope| scope.starts_with(&label.scope) || label.scope.starts_with(scope))).collect();
+                    let labels = history
+                        .labels(&scope)?
+                        .into_iter()
+                        .filter(|label| {
+                            scopes.iter().any(|scope| {
+                                scope.starts_with(&label.scope) || label.scope.starts_with(scope)
+                            })
+                        })
+                        .collect();
                     Ok::<_, std::io::Error>((entries, labels, history.retention_days()?))
-                }).await
-            }.await;
+                })
+                .await
+            }
+            .await;
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
                     Ok((entries, labels, retention)) => {
-                        this.retention_input.update(cx, |editor, cx| editor.set_text(retention.map(|days| days.to_string()).unwrap_or_default(), window, cx));
+                        this.retention_input.update(cx, |editor, cx| {
+                            editor.set_text(
+                                retention.map(|days| days.to_string()).unwrap_or_default(),
+                                window,
+                                cx,
+                            )
+                        });
                         this.entries = entries;
                         this.labels = labels;
                         this.rebuild_rows();
@@ -405,28 +597,57 @@ impl HistoryView {
                     Err(error) => this.status = format!("History could not be loaded: {error}"),
                 }
                 cx.notify();
-            }).ok();
-        }).detach();
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy { return; }
-        let Some(entry) = self.entries.get(index).cloned() else { return };
+        if self.busy {
+            return;
+        }
+        let Some(entry) = self.entries.get(index).cloned() else {
+            return;
+        };
         self.selected = Some(index);
         self.selected_label = None;
         self.preview = None;
         self.clear_diff_blocks(cx);
         self.busy = true;
         self.status = "Loading revision…".into();
-        let source = if self.file_scope { self.scope.clone() } else { entry.source.clone() };
-        let comparison = self.compare_to.clone().filter(|other| self.file_scope || other.source == entry.source);
-        if comparison.is_none() { self.compare_to = None; }
+        let source = if self.file_scope {
+            self.scope.clone()
+        } else {
+            entry.source.clone()
+        };
+        let comparison = self
+            .compare_to
+            .clone()
+            .filter(|other| self.file_scope || other.source == entry.source);
+        if comparison.is_none() {
+            self.compare_to = None;
+        }
         // Prefer live text from the project, including changes not yet saved to disk.
-        let open_text = self.project.read(cx).find_worktree(&source, cx).and_then(|(worktree, path)| {
-            let path = ProjectPath { worktree_id: worktree.read(cx).id(), path };
-            self.project.read(cx).get_open_buffer(&path, cx)
-        }).map(|buffer| buffer.read(cx).text_snapshot().text_with_line_endings().into_bytes());
+        let open_text = self
+            .project
+            .read(cx)
+            .find_worktree(&source, cx)
+            .and_then(|(worktree, path)| {
+                let path = ProjectPath {
+                    worktree_id: worktree.read(cx).id(),
+                    path,
+                };
+                self.project.read(cx).get_open_buffer(&path, cx)
+            })
+            .map(|buffer| {
+                buffer
+                    .read(cx)
+                    .text_snapshot()
+                    .text_with_line_endings()
+                    .into_bytes()
+            });
         cx.spawn_in(window, async move |this, cx| {
             let result = cx.background_spawn(async move {
                 let historical_bytes = if entry.revision.is_deleted() { None } else { Some(entry.revision.read()?) };
@@ -464,7 +685,9 @@ impl HistoryView {
     }
 
     fn configure_retention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy { return; }
+        if self.busy {
+            return;
+        }
         let value = self.retention_input.read(cx).text(cx);
         let days = if value.trim().is_empty() {
             None
@@ -491,14 +714,18 @@ impl HistoryView {
         self.busy = true;
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
-                if confirmation.await != Ok(0) { return Ok::<_, std::io::Error>(None); }
+                if confirmation.await != Ok(0) {
+                    return Ok::<_, std::io::Error>(None);
+                }
                 LocalHistory::flush_pending().await?;
                 cx.background_spawn(async move {
                     let history = LocalHistory::default_location();
                     history.set_retention_days(days)?;
                     history.prune_expired().map(Some)
-                }).await
-            }.await;
+                })
+                .await
+            }
+            .await;
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
@@ -507,36 +734,59 @@ impl HistoryView {
                     Err(error) => this.status = format!("Could not change retention: {error}"),
                 }
                 cx.notify();
-            }).ok();
-        }).detach();
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
     fn export_scope_patch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy { return; }
-        let (Some(before), Some(after)) = (self.patch_base, self.selected_timestamp()) else { return };
+        if self.busy {
+            return;
+        }
+        let (Some(before), Some(after)) = (self.patch_base, self.selected_timestamp()) else {
+            return;
+        };
         let scope = self.scope.clone();
         let scopes = self.scopes.clone();
         let file_scope = self.file_scope;
-        let parent = self.project.read(cx).find_worktree(&scope, cx).map(|(worktree, _)| worktree.read(cx).abs_path().to_path_buf()).unwrap_or_else(|| scope.clone());
+        let parent = self
+            .project
+            .read(cx)
+            .find_worktree(&scope, cx)
+            .map(|(worktree, _)| worktree.read(cx).abs_path().to_path_buf())
+            .unwrap_or_else(|| scope.clone());
         let picker = cx.prompt_for_new_path(&parent, Some("local-history-scope.patch"));
         self.busy = true;
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
-                let Some(destination) = picker.await?? else { return Ok::<_, anyhow::Error>(None); };
+                let Some(destination) = picker.await?? else {
+                    return Ok::<_, anyhow::Error>(None);
+                };
                 LocalHistory::flush_pending().await?;
                 cx.background_spawn(async move {
                     let history = LocalHistory::default_location();
                     let patch = if file_scope {
-                        history.patch_states(&scope, history.file_state_at(&scope, before)?, history.file_state_at(&scope, after)?)?
+                        history.patch_states(
+                            &scope,
+                            history.file_state_at(&scope, before)?,
+                            history.file_state_at(&scope, after)?,
+                        )?
                     } else {
                         history.patch_between_scopes(&scope, &scopes, before, after)?
                     };
-                    if patch.is_empty() { return Err(std::io::Error::other("No changes to export")); }
+                    if patch.is_empty() {
+                        return Err(std::io::Error::other("No changes to export"));
+                    }
                     save_history_patch(&destination, &patch)?;
                     Ok(destination)
-                }).await.map(Some).map_err(anyhow::Error::from)
-            }.await;
+                })
+                .await
+                .map(Some)
+                .map_err(anyhow::Error::from)
+            }
+            .await;
             this.update_in(cx, |this, _, cx| {
                 this.busy = false;
                 this.status = match result {
@@ -545,13 +795,17 @@ impl HistoryView {
                     Err(error) => format!("Patch export failed: {error}"),
                 };
                 cx.notify();
-            }).ok();
-        }).detach();
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
     fn compare_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy { return; }
+        if self.busy {
+            return;
+        }
         let Some(index) = self.selected else { return };
         if self.compare_to.is_some() {
             self.compare_to = None;
@@ -562,28 +816,53 @@ impl HistoryView {
     }
 
     fn export_patch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy { return; }
+        if self.busy {
+            return;
+        }
         let Some(preview) = &self.preview else { return };
         let source = preview.target.clone();
         let old = preview.historical_bytes.clone();
         let new = preview.comparison_bytes.clone();
-        let root = self.project.read(cx).find_worktree(&source, cx).map(|(worktree, _)| worktree.read(cx).abs_path().to_path_buf());
+        let root = self
+            .project
+            .read(cx)
+            .find_worktree(&source, cx)
+            .map(|(worktree, _)| worktree.read(cx).abs_path().to_path_buf());
         let Some(root) = root else { return };
-        let Some(relative) = source.strip_prefix(&root).ok() else { return };
-        let filename = if relative.as_os_str().is_empty() { source.file_name().and_then(|name| name.to_str()).map(str::to_owned) } else { relative.to_str().map(|name| name.replace(std::path::MAIN_SEPARATOR, "/")) };
+        let Some(relative) = source.strip_prefix(&root).ok() else {
+            return;
+        };
+        let filename = if relative.as_os_str().is_empty() {
+            source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        } else {
+            relative
+                .to_str()
+                .map(|name| name.replace(std::path::MAIN_SEPARATOR, "/"))
+        };
         let Some(filename) = filename else { return };
         let picker = cx.prompt_for_new_path(&root, Some("local-history.patch"));
         self.busy = true;
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
-                let Some(destination) = picker.await?? else { return Ok::<_, anyhow::Error>(None); };
+                let Some(destination) = picker.await?? else {
+                    return Ok::<_, anyhow::Error>(None);
+                };
                 cx.background_spawn(async move {
                     let patch = history_patch(&filename, old.as_deref(), new.as_deref())?;
-                    if patch.is_empty() { return Err(std::io::Error::other("No changes to export")); }
+                    if patch.is_empty() {
+                        return Err(std::io::Error::other("No changes to export"));
+                    }
                     save_history_patch(&destination, &patch)?;
                     Ok(destination)
-                }).await.map(Some).map_err(anyhow::Error::from)
-            }.await;
+                })
+                .await
+                .map(Some)
+                .map_err(anyhow::Error::from)
+            }
+            .await;
             this.update_in(cx, |this, _, cx| {
                 this.busy = false;
                 this.status = match result {
@@ -592,19 +871,27 @@ impl HistoryView {
                     Err(error) => format!("Patch export failed: {error}"),
                 };
                 cx.notify();
-            }).ok();
-        }).detach();
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
     fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy { return; }
-        let Some(timestamp) = self.selected_timestamp() else { return };
+        if self.busy {
+            return;
+        }
+        let Some(timestamp) = self.selected_timestamp() else {
+            return;
+        };
         let scope = self.scope.clone();
         let scopes = self.scopes.clone();
         let file_scope = self.file_scope;
         let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: false, directories: true, multiple: false,
+            files: false,
+            directories: true,
+            multiple: false,
             prompt: Some("Choose a parent folder for a recovered copy".into()),
         });
         self.busy = true;
@@ -615,16 +902,23 @@ impl HistoryView {
                     return Ok::<_, anyhow::Error>(None);
                 };
                 LocalHistory::flush_pending().await?;
-                let folder = cx.background_spawn(async move {
-                    let history = LocalHistory::default_location();
-                    if file_scope {
-                        history.export_states(&scope, history.file_state_at(&scope, timestamp)?, &parent)
-                    } else {
-                        history.export_scopes_at(&scope, &scopes, timestamp, &parent)
-                    }
-                }).await?;
+                let folder = cx
+                    .background_spawn(async move {
+                        let history = LocalHistory::default_location();
+                        if file_scope {
+                            history.export_states(
+                                &scope,
+                                history.file_state_at(&scope, timestamp)?,
+                                &parent,
+                            )
+                        } else {
+                            history.export_scopes_at(&scope, &scopes, timestamp, &parent)
+                        }
+                    })
+                    .await?;
                 Ok(Some(folder))
-            }.await;
+            }
+            .await;
             this.update_in(cx, |this, _, cx| {
                 this.busy = false;
                 match result {
@@ -636,8 +930,10 @@ impl HistoryView {
                     Err(error) => this.status = format!("Export failed: {error}"),
                 }
                 cx.notify();
-            }).ok();
-        }).detach();
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -645,8 +941,12 @@ impl HistoryView {
     /// absent at the selected timestamp. All affected files are checkpointed
     /// first; unknown paths are never removed.
     fn restore_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy { return; }
-        let Some(timestamp) = self.selected_timestamp() else { return };
+        if self.busy {
+            return;
+        }
+        let Some(timestamp) = self.selected_timestamp() else {
+            return;
+        };
         let scope = self.scope.clone();
         let scopes = self.scopes.clone();
         let file_scope = self.file_scope;
@@ -865,15 +1165,26 @@ impl HistoryView {
     /// Restore a file or one diff fragment through Zed's actual project buffer.
     /// The displayed current version is a precondition; never apply to a stale diff.
     fn restore(&mut self, fragment: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy { return; }
+        if self.busy {
+            return;
+        }
         let Some(preview) = &self.preview else { return };
-        if preview.entry.revision.is_deleted() || self.compare_to.is_some() { return; }
+        if preview.entry.revision.is_deleted() || self.compare_to.is_some() {
+            return;
+        }
         let source = preview.target.clone();
         let expected = preview.current.clone();
         let expected_disk = preview.disk.clone();
         let replacement = if let Some(index) = fragment {
-            let Some(hunk) = preview.hunks.get(index) else { return };
-            match restore_fragment(&expected, &expected, hunk.current_bytes.clone(), &preview.historical[hunk.historical_bytes.clone()]) {
+            let Some(hunk) = preview.hunks.get(index) else {
+                return;
+            };
+            match restore_fragment(
+                &expected,
+                &expected,
+                hunk.current_bytes.clone(),
+                &preview.historical[hunk.historical_bytes.clone()],
+            ) {
                 Ok(text) => text,
                 Err(error) => {
                     self.status = format!("Invalid recovery fragment: {error}");
@@ -889,13 +1200,20 @@ impl HistoryView {
             cx.notify();
             return;
         };
-        if worktree.read(cx).entry_for_path(&path).is_some_and(|entry| entry.is_external || entry.is_private) {
+        if worktree
+            .read(cx)
+            .entry_for_path(&path)
+            .is_some_and(|entry| entry.is_external || entry.is_private)
+        {
             self.status = "Recovery is disabled for external or private files".into();
             cx.notify();
             return;
         }
         let worktree_root = worktree.read(cx).abs_path().to_path_buf();
-        let project_path = ProjectPath { worktree_id: worktree.read(cx).id(), path };
+        let project_path = ProjectPath {
+            worktree_id: worktree.read(cx).id(),
+            path,
+        };
         let project = self.project.clone();
         let confirmation = window.prompt(
             PromptLevel::Info,
@@ -915,13 +1233,25 @@ impl HistoryView {
                     let source = source.clone();
                     let root = worktree_root.clone();
                     async move { validate_recovery_target(&root, &source) }
-                }).await?;
-                let buffer = project.update(cx, |project, cx| project.open_buffer(project_path, cx)).await?;
-                let (version, current, current_bytes, writable) = buffer.read_with(cx, |buffer, _| {
-                    (buffer.version(), buffer.text(), buffer.text_snapshot().text_with_line_endings(), buffer.capability() == Capability::ReadWrite)
-                });
+                })
+                .await?;
+                let buffer = project
+                    .update(cx, |project, cx| project.open_buffer(project_path, cx))
+                    .await?;
+                let (version, current, current_bytes, writable) =
+                    buffer.read_with(cx, |buffer, _| {
+                        (
+                            buffer.version(),
+                            buffer.text(),
+                            buffer.text_snapshot().text_with_line_endings(),
+                            buffer.capability() == Capability::ReadWrite,
+                        )
+                    });
                 anyhow::ensure!(writable, "File is read-only");
-                anyhow::ensure!(current == expected, "File changed since preview; refresh and try again");
+                anyhow::ensure!(
+                    current == expected,
+                    "File changed since preview; refresh and try again"
+                );
                 LocalHistory::flush_pending().await?;
                 let source_for_checkpoint = source.clone();
                 cx.background_spawn(async move {
@@ -938,23 +1268,38 @@ impl HistoryView {
                     }
                     history.checkpoint(&source, current_bytes.as_bytes())?;
                     if read_live_file(&source)? != disk {
-                        return Err(std::io::Error::other("File changed on disk during checkpoint"));
+                        return Err(std::io::Error::other(
+                            "File changed on disk during checkpoint",
+                        ));
                     }
                     Ok(())
-                }).await?;
+                })
+                .await?;
                 buffer.update(cx, |buffer, cx| {
-                    anyhow::ensure!(buffer.version() == version && buffer.capability() == Capability::ReadWrite, "File changed during checkpoint");
-                    let current_path = buffer.file().and_then(|file| file.as_local()).map(|file| file.abs_path(cx));
-                    anyhow::ensure!(current_path.as_ref() == Some(&source), "File moved during checkpoint");
+                    anyhow::ensure!(
+                        buffer.version() == version && buffer.capability() == Capability::ReadWrite,
+                        "File changed during checkpoint"
+                    );
+                    let current_path = buffer
+                        .file()
+                        .and_then(|file| file.as_local())
+                        .map(|file| file.abs_path(cx));
+                    anyhow::ensure!(
+                        current_path.as_ref() == Some(&source),
+                        "File moved during checkpoint"
+                    );
                     buffer.finalize_last_transaction();
                     buffer.set_text(replacement, cx);
                     buffer.finalize_last_transaction();
                     Ok::<_, anyhow::Error>(())
                 })?;
-                project.update(cx, |project, cx| project.save_buffer(buffer, cx)).await?;
+                project
+                    .update(cx, |project, cx| project.save_buffer(buffer, cx))
+                    .await?;
                 LocalHistory::flush_pending().await?;
                 Ok::<_, anyhow::Error>(true)
-            }.await;
+            }
+            .await;
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
@@ -963,8 +1308,10 @@ impl HistoryView {
                     Err(error) => this.status = format!("Recovery did not complete: {error}"),
                 }
                 cx.notify();
-            }).ok();
-        }).detach();
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 }
@@ -975,18 +1322,36 @@ fn recovery_path(
     cx: &gpui::AsyncWindowContext,
 ) -> anyhow::Result<(ProjectPath, PathBuf)> {
     project.read_with(cx, |project, cx| {
-        let (worktree, path) = project.find_worktree(source, cx)
+        let (worktree, path) = project
+            .find_worktree(source, cx)
             .ok_or_else(|| anyhow::anyhow!("{} is outside the project", source.display()))?;
         let worktree = worktree.read(cx);
         anyhow::ensure!(worktree.is_local(), "Remote recovery is unsupported");
-        anyhow::ensure!(!worktree.entry_for_path(&path).is_some_and(|entry| entry.is_external || entry.is_private || entry.is_fifo), "Private, external or special file: {}", source.display());
-        Ok((ProjectPath { worktree_id: worktree.id(), path }, worktree.abs_path().to_path_buf()))
+        anyhow::ensure!(
+            !worktree
+                .entry_for_path(&path)
+                .is_some_and(|entry| entry.is_external || entry.is_private || entry.is_fifo),
+            "Private, external or special file: {}",
+            source.display()
+        );
+        Ok((
+            ProjectPath {
+                worktree_id: worktree.id(),
+                path,
+            },
+            worktree.abs_path().to_path_buf(),
+        ))
     })
 }
 
 impl Render for HistoryView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let can_restore = !self.busy && self.compare_to.is_none() && self.preview.as_ref().is_some_and(|p| !p.entry.revision.is_deleted());
+        let can_restore = !self.busy
+            && self.compare_to.is_none()
+            && self
+                .preview
+                .as_ref()
+                .is_some_and(|p| !p.entry.revision.is_deleted());
         let has_timestamp = self.selected_timestamp().is_some();
         let background = cx.theme().colors().background;
         let border = cx.theme().colors().border;
@@ -1071,14 +1436,23 @@ mod tests {
     use crate::editor_tests::init_test;
 
     #[gpui::test]
-    async fn test_local_history_diff_blocks_preserve_selectable_source_text(cx: &mut gpui::TestAppContext) {
+    async fn test_local_history_diff_blocks_preserve_selectable_source_text(
+        cx: &mut gpui::TestAppContext,
+    ) {
         init_test(cx, |_| {});
         let fs = project::FakeFs::new(cx.executor());
-        let root = if cfg!(windows) { PathBuf::from("C:\\history-test") } else { PathBuf::from("/history-test") };
-        fs.insert_tree(&root, serde_json::json!({ "file": "" })).await;
+        let root = if cfg!(windows) {
+            PathBuf::from("C:\\history-test")
+        } else {
+            PathBuf::from("/history-test")
+        };
+        fs.insert_tree(&root, serde_json::json!({ "file": "" }))
+            .await;
         let project = Project::test(fs, [root.as_path()], cx).await;
         let path = root.join("file");
-        let view = cx.add_window(|window, cx| HistoryView::new(path.clone(), vec![path], true, project, window, cx));
+        let view = cx.add_window(|window, cx| {
+            HistoryView::new(path.clone(), vec![path], true, project, window, cx)
+        });
         view.update(cx, |view, window, cx| {
             let old = "same\nold\nextra\nlast\n";
             let current = "same\nnew\nlast\n";
@@ -1090,10 +1464,17 @@ mod tests {
             assert!(view.current_blocks.len() > view.old_blocks.len());
             assert_eq!(view.old_editor.read(cx).text(cx), old);
             assert_eq!(view.current_editor.read(cx).text(cx), current);
-            assert!(view.old_editor.read(cx).highlighted_rows::<HistoryDiffHighlight>(cx).next().is_some());
+            assert!(
+                view.old_editor
+                    .read(cx)
+                    .highlighted_rows::<HistoryDiffHighlight>(cx)
+                    .next()
+                    .is_some()
+            );
             view.clear_diff_blocks(cx);
             assert!(view.old_blocks.is_empty());
             assert!(view.current_blocks.is_empty());
-        }).unwrap();
+        })
+        .unwrap();
     }
 }

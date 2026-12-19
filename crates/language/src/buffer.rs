@@ -1449,11 +1449,7 @@ impl Buffer {
     /// Install an observer for exact text revisions, including the initial state.
     /// Unlike event subscribers, it runs synchronously at the edit boundary.
     /// Observers should only capture a cheap snapshot and defer I/O.
-    pub fn set_revision_observer(
-        &mut self,
-        observer: impl Fn(&Buffer, &App) + 'static,
-        cx: &App,
-    ) {
+    pub fn set_revision_observer(&mut self, observer: impl Fn(&Buffer, &App) + 'static, cx: &App) {
         self.revision_observer = Some(Box::new(observer));
         self.observe_revision(cx);
     }
@@ -6310,10 +6306,7 @@ mod tests {
             assert!(buffer.redo(cx).is_some());
         });
 
-        assert_eq!(
-            &*revisions.borrow(),
-            &["a", "ab", "abc", "ab", "abc"],
-        );
+        assert_eq!(&*revisions.borrow(), &["a", "ab", "abc", "ab", "abc"],);
     }
 
     #[gpui::test]
