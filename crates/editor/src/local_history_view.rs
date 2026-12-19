@@ -1181,7 +1181,7 @@ impl HistoryView {
     fn focus_adjacent(&self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
         let mut handles = vec![self.focus_handle.clone()];
         for editor in [&self.search_input, &self.label_input, &self.retention_input] {
-            handles.push(editor.read(cx).focus_handle(cx).clone());
+            handles.push(editor.read(cx).focus_handle(cx));
         }
         let current = handles
             .iter()
