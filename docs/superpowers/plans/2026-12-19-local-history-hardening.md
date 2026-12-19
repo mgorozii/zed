@@ -4528,7 +4528,7 @@ Release Notes:
 
 **Files:** none (verification), then the README marker.
 
-- [ ] **Step 1: Run every gate on the final tree**
+- [x] **Step 1: Run every gate on the final tree**
 
 ```bash
 cd /Users/max/projects/zed-pr-check
@@ -4542,7 +4542,7 @@ Expected: `cargo fmt` prints nothing; every `test result:` line has `0 failed`; 
 
 Record the counts per crate for the PR description.
 
-- [x] **Step 2: Confirm no test touched the real store**
+- [ ] **Step 2: Confirm no test touched the real store**
 
 ```bash
 ls "$HOME/Library/Application Support/Zed/local-history-v1" 2>&1
@@ -4550,7 +4550,7 @@ ls "$HOME/Library/Application Support/Zed/local-history-v1" 2>&1
 
 Expected: `No such file or directory` (this machine has no store yet). If it exists, list its buckets: a test reached the real location; find it with `grep -rn 'default_location' crates --include='*.rs'` and fix it before going on.
 
-- [x] **Step 3: Launch the real app once**
+- [ ] **Step 3: Launch the real app once**
 
 ```bash
 cargo build --locked -p gpui_platform -p zed --features gpui_platform/runtime_shaders
@@ -4565,7 +4565,7 @@ grep -ci 'local history' "$SMOKE/zed.log"
 
 Expected: at least one bucket under `$SMOKE/data` (the scan recorded `main.rs`) and no panic in the log. Try to open the window with AppleScript (`osascript -e 'tell application "System Events" to keystroke "p" using command down'`, then typing `local history` and pressing Enter, then `screencapture -x "$SMOKE/window.png"`). If macOS refuses assistive access, the window itself stays covered by the GPUI tests: say so in the report. Then `kill $ZED_PID` and check with `find "$SMOKE/data" -name '*.snapshot*' | wc -l` that revisions exist.
 
-- [x] **Step 4: Have the staff engineer review the final diff**
+- [ ] **Step 4: Have the staff engineer review the final diff**
 
 Send the diff (`git diff 9c4be0217f..HEAD --stat` and the files) to the staff engineer persona with the spec and ask for merge blockers only. Fix every blocker with a test, rerun Step 1.
 
@@ -4592,6 +4592,7 @@ Results of 2026-12-19:
 - Step 2: neither `Zed` nor `Zed-dev` has a `local-history-v1` directory; no test reached a real store.
 - Step 3: the debug app started on the temporary project, its first scan recorded both files as two buckets under `$SMOKE/data`, and the log stayed empty. macOS refused assistive access to `osascript`, and the user was working on the machine, so the window was not opened and nothing was clicked; the app was stopped with `SIGTERM`. `crates/project/LOCAL_HISTORY.md` says that visual alignment is unchecked.
 - Step 4: three reviewers reported (Rust staff engineer, IDEA user, UX designer). The blocker was a UTF-8 byte order mark recorded by worktree scans: restoring such a state wrote a doubled mark and a restore from the project panel refused the file. Fixed with tests in the commits "fix(local-history): act on the review of the recovery paths" and "style(local-history): drop a redundant clone"; the spec lists the amendments.
+- Step 1, final tree: `editor` 1294 passed (26 for the window), `project` 179 (54 for storage and the writer), `language` 201, `project_panel` 152, 0 failed; the clippy script and `cargo fmt --check` are clean; `cargo test -p zed --bin zed keymap` passes its 5 tests.
 - Step 1, run again on the final tree: one upstream test of `language` (`test_with_parser_resets_after_cancellation`) failed once in five full runs and passed in isolation and in four more full runs; it shares the parser pool with other tests and this branch does not touch it.
 
 - [ ] **Step 6: Record the outcome**
