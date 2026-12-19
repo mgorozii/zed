@@ -43,7 +43,7 @@ If you're coming from WebStorm, the fastest way to feel at home is to use the Je
 
 This maps familiar shortcuts like {#kb:jetbrains project_symbols::Toggle} for Go to Class and {#kb:jetbrains command_palette::Toggle} for Find Action.
 
-In editors, the JetBrains keymap also makes `Alt+Left` / `Alt+Right` and `Shift+Alt+Left` / `Shift+Alt+Right` move and select by subword, so identifiers like `camelCase` and `snake_case` behave like WebStorm's CamelHumps navigation.
+In editors on Linux and Windows, the JetBrains keymap also makes `Alt+Left` / `Alt+Right` and `Shift+Alt+Left` / `Shift+Alt+Right` move and select by subword, so identifiers like `camelCase` and `snake_case` behave like WebStorm's CamelHumps navigation. On macOS they move and select by word, as IntelliJ IDEA does by default.
 
 ## Set Up Editor Preferences
 
@@ -103,8 +103,8 @@ If you chose the JetBrains keymap during onboarding, most of your shortcuts shou
 | Delete Line                   | {#kb:jetbrains editor::DeleteLine}                                                                    |
 | Move Line Up/Down             | {#kb:jetbrains editor::MoveLineUp} / {#kb:jetbrains editor::MoveLineDown}                             |
 | Expand/Shrink Selection       | {#kb:jetbrains editor::SelectLargerSyntaxNode} / {#kb:jetbrains editor::SelectSmallerSyntaxNode}      |
-| Move by subword               | {#kb:jetbrains editor::MoveToPreviousSubwordStart} / {#kb:jetbrains editor::MoveToNextSubwordEnd}     |
-| Select by subword             | {#kb:jetbrains editor::SelectToPreviousSubwordStart} / {#kb:jetbrains editor::SelectToNextSubwordEnd} |
+| Move by word (macOS) or subword | `Alt + Left/Right`         |
+| Select by word (macOS) or subword | `Shift + Alt + Left/Right` |
 | Comment Line                  | {#kb:jetbrains editor::ToggleComments}                                                                |
 | Go Back / Forward             | {#kb:jetbrains pane::GoBack} / {#kb:jetbrains pane::GoForward}                                        |
 | Toggle Breakpoint             | {#kb:jetbrains editor::ToggleBreakpoint}                                                              |
