@@ -1381,11 +1381,12 @@ fn next_command(
             }
             Some(_) => {
                 let command = foreground.pop_front()?;
-                if matches!(&command, HistoryCommand::Record(revision) if superseded(revision, foreground))
-                {
-                    continue;
+                match &command {
+                    HistoryCommand::Record(revision) if superseded(revision, foreground) => {
+                        continue;
+                    }
+                    _ => return Some(command),
                 }
-                return Some(command);
             }
             None => return baseline.pop().map(HistoryCommand::Disk),
         }
@@ -1473,7 +1474,8 @@ fn run_command(history: &LocalHistory, command: HistoryCommand, failure: &mut Op
             // before their text is materialized.
             if revision.snapshot.len() as u64 > MAX_RECORDED_FILE_BYTES {
                 log::info!(
-                    "Local History does not track files larger than {MAX_RECORDED_FILE_BYTES} bytes: {}",
+                    "Local History does not track files larger than \
+                     {MAX_RECORDED_FILE_BYTES} bytes: {}",
                     revision.path.display()
                 );
                 return;
