@@ -149,7 +149,7 @@ untitled buffers, automatic action grouping, native global settings
 integration and a configurable total storage budget. Retention uses calendar
 days rather than IDEA's working-day policy. Multi-selection across different
 Windows volumes opens separate windows. Keyboard handling is covered by
-GPUI tests; visual alignment was checked in one manual launch.
+GPUI tests; visual alignment has not been checked in a running app.
 
 ## Validation
 
