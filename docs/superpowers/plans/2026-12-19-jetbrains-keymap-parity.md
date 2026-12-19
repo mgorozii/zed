@@ -699,11 +699,11 @@
 
   In `docs/superpowers/plans/2026-12-19-local-history-hardening.md`, Task 12 Steps 5 and 6.
 
-- [ ] **Step 2: Remove the review marker**
+- [x] **Step 2: Remove the review marker**
 
   Remove the two lines `> [!IMPORTANT]` and `> Remove this line to confirm you've reviewed this PR before submitting.` from `README.md`, as the repository owner authorized for merges done by this agent.
 
-- [ ] **Step 3: Merge**
+- [x] **Step 3: Merge**
 
   ```sh
   gh pr merge 3 --repo mgorozii/zed --merge
