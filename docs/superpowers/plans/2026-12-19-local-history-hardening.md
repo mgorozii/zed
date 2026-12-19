@@ -3213,59 +3213,159 @@ The revision list has focus when the window opens; up and down move the selectio
 - Modify: `crates/editor/src/local_history_view.rs` (`HistoryView`, `new`, `select`, `render`, new `impl Focusable`)
 
 **Interfaces:**
-- Produces: `impl Focusable for HistoryView`; fields `focus_handle: FocusHandle`, `timeline_scroll: UniformListScrollHandle`, `selection_load: u64`; methods `select_adjacent(step: isize, window, cx)`, `select_edge(first: bool, window, cx)`, `confirm(window, cx)`.
+- Produces: `impl Focusable for HistoryView`; fields `focus_handle: FocusHandle`, `timeline_scroll: UniformListScrollHandle`, `selection_load: u64`; methods `selected_row()`, `scroll_to_selection()`, `select_row(row, window, cx)`, `select_adjacent(step: isize, window, cx)`, `select_edge(first: bool, window, cx)`, `confirm(window, cx)`, `can_restore()`; `render` is split into one method per part of the window.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
+
+```rust
+    /// Unit tests do not load the keymaps the app ships with.
+    fn load_default_keymap(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let bindings =
+                settings::KeymapFile::load_asset_cached(settings::DEFAULT_KEYMAP_PATH, cx).unwrap();
+            cx.bind_keys(bindings);
+        });
+    }
+```
 
 ```rust
     #[gpui::test]
     async fn test_local_history_selection_moves_while_a_preview_loads(cx: &mut TestAppContext) {
         let harness = harness(cx).await;
-        let base = now_nanos();
-        harness.history.record(&harness.path, b"one\n", base - 30).unwrap();
-        harness.history.record(&harness.path, b"two\n", base - 20).unwrap();
+        harness
+            .history
+            .record(&harness.path, b"one\n", now_nanos())
+            .unwrap();
+        harness
+            .history
+            .record(&harness.path, b"two\n", now_nanos())
+            .unwrap();
         let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
-        cx.executor().run_until_parked();
-        view.update(cx, |view, window, cx| {
+        settle(&view, cx).await;
+        in_view(&view, cx, |view, window, cx| {
             view.select(1, window, cx);
             view.select(2, window, cx);
         });
-        cx.executor().run_until_parked();
-        let view = view.read(cx);
-        assert_eq!(view.selected, Some(2));
-        assert_eq!(view.preview.as_ref().unwrap().historical, "one\n");
+        settle(&view, cx).await;
+        read_view(&view, cx, |view| {
+            assert_eq!(view.selected, Some(2));
+            assert_eq!(view.preview.as_ref().unwrap().historical, "current\n");
+        });
     }
 
     #[gpui::test]
     async fn test_local_history_keyboard_moves_the_selection_and_closes(cx: &mut TestAppContext) {
         let harness = harness(cx).await;
-        let base = now_nanos();
-        harness.history.record(&harness.path, b"one\n", base - 20).unwrap();
-        harness.history.record(&harness.path, b"two\n", base - 10).unwrap();
+        load_default_keymap(cx);
+        harness
+            .history
+            .record(&harness.path, b"one\n", now_nanos())
+            .unwrap();
+        harness
+            .history
+            .record(&harness.path, b"two\n", now_nanos())
+            .unwrap();
         let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
-        cx.executor().run_until_parked();
-        assert_eq!(view.read(cx).selected, Some(0));
+        settle(&view, cx).await;
+        let selected = |cx: &mut VisualTestContext| read_view(&view, cx, |view| view.selected);
+        assert_eq!(selected(cx), Some(0));
         cx.simulate_keystrokes("down");
-        assert_eq!(view.read(cx).selected, Some(1));
+        cx.executor().run_until_parked();
+        assert_eq!(selected(cx), Some(1));
         cx.simulate_keystrokes("pagedown");
-        assert_eq!(view.read(cx).selected, Some(2));
+        cx.executor().run_until_parked();
+        assert_eq!(selected(cx), Some(2));
         cx.simulate_keystrokes("pageup");
-        assert_eq!(view.read(cx).selected, Some(0));
+        cx.executor().run_until_parked();
+        assert_eq!(selected(cx), Some(0));
         let weak = view.downgrade();
         cx.simulate_keystrokes("escape");
         cx.executor().run_until_parked();
+        drop(view);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[gpui::test]
+    async fn test_local_history_keyboard_reaches_a_label(cx: &mut TestAppContext) {
+        let harness = harness(cx).await;
+        load_default_keymap(cx);
+        harness
+            .history
+            .record(&harness.path, b"two\n", now_nanos())
+            .unwrap();
+        let label = harness
+            .history
+            .put_label_at(&harness.path, "before refactor", now_nanos())
+            .unwrap();
+        let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        settle(&view, cx).await;
+        assert_eq!(read_view(&view, cx, |view| view.rows.len()), 3);
+        cx.simulate_keystrokes("up");
+        cx.executor().run_until_parked();
+        read_view(&view, cx, |view| {
+            assert_eq!(view.selected_label, Some(label.timestamp_nanos));
+            assert_eq!(view.selected_timestamp(), Some(label.timestamp_nanos));
+            assert!(view.preview.is_none());
+        });
+        cx.simulate_keystrokes("down");
+        cx.executor().run_until_parked();
+        read_view(&view, cx, |view| {
+            assert_eq!(view.selected_label, None);
+            assert_eq!(view.selected, Some(0));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_local_history_enter_runs_the_focused_field(cx: &mut TestAppContext) {
+        let harness = harness(cx).await;
+        load_default_keymap(cx);
+        harness
+            .history
+            .record(&harness.path, b"two\n", now_nanos())
+            .unwrap();
+        let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        settle(&view, cx).await;
+
+        in_view(&view, cx, |view, window, cx| {
+            view.search_input
+                .update(cx, |editor, cx| editor.set_text("two", window, cx));
+            window.focus(&view.search_input.read(cx).focus_handle(cx), cx);
+        });
+        cx.simulate_keystrokes("enter");
+        settle(&view, cx).await;
+        read_view(&view, cx, |view| {
+            assert_eq!(view.entries.len(), 1);
+            assert_eq!(view.preview.as_ref().unwrap().historical, "two\n");
+        });
+
+        in_view(&view, cx, |view, window, cx| {
+            view.label_input.update(cx, |editor, cx| {
+                editor.set_text("before refactor", window, cx)
+            });
+            window.focus(&view.label_input.read(cx).focus_handle(cx), cx);
+        });
+        cx.simulate_keystrokes("enter");
+        settle(&view, cx).await;
+        let labels = harness.history.labels(&harness.path).unwrap();
+        assert!(labels.iter().any(|label| label.name == "before refactor"));
+
+        in_view(&view, cx, |view, window, cx| {
+            window.focus(&view.focus_handle(cx), cx)
+        });
+        cx.simulate_keystrokes("enter");
+        cx.executor().run_until_parked();
+        assert!(cx.has_pending_prompt());
     }
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run: `VIEW-TESTS`
-Expected: the first test fails with `selected == Some(1)` (the second `select` was ignored while busy); the second fails at `simulate_keystrokes("down")` (nothing handles the key) or at `selected == Some(1)`.
+Expected: the first test fails with `selected == Some(1)` (the second `select` was ignored while busy); the keyboard tests fail because nothing handles the keys.
 
-- [ ] **Step 3: Track the latest selection**
+- [x] **Step 3: Track the latest selection**
 
-Add the fields (`focus_handle: cx.focus_handle()`, `timeline_scroll: UniformListScrollHandle::new()`, `selection_load: 0` in `new`) and add:
+Add the fields (`focus_handle: cx.focus_handle()`, `timeline_scroll: UniformListScrollHandle::new()`, `selection_load: 0` in `new`), derive `PartialEq` for `TimelineRow`, and add:
 
 ```rust
 impl Focusable for HistoryView {
@@ -3275,13 +3375,21 @@ impl Focusable for HistoryView {
 }
 ```
 
-GPUI focuses the root view of a new window when it implements `Focusable`.
-
-In `select`: delete `self.busy = true;` and the `this.busy = false;` line in the completion closure, and add a counter so a load that was superseded is discarded:
+A new window does not focus its root view by itself. End `new` with:
 
 ```rust
+        // The list takes the keyboard as soon as the window opens.
+        window.focus(&this.focus_handle, cx);
+        this
+```
+
+In `select`: delete `self.busy = true;` and the `this.busy = false;` line in the completion closure. The guard at the top stays, so a selection never interrupts a restore. Add a counter so that a load that was superseded is discarded:
+
+```rust
+        // Loading a preview must not block the next selection: a superseded load is discarded.
         self.selection_load += 1;
         let load = self.selection_load;
+        self.scroll_to_selection();
 ```
 
 before `cx.spawn_in(window, async move |this, cx| {`, and at the top of the completion closure:
@@ -3292,65 +3400,373 @@ before `cx.spawn_in(window, async move |this, cx| {`, and at the top of the comp
                 }
 ```
 
-Scroll the list to the new selection, right after `self.selected = Some(index);`:
-
-```rust
-        if let Some(row) = self
-            .rows
-            .iter()
-            .position(|row| matches!(row, TimelineRow::Revision(index)))
-        {
-            self.timeline_scroll.scroll_to_item(row, ScrollStrategy::Nearest);
-        }
-```
+`select_label` also calls `self.scroll_to_selection();` right after it sets `selected_label`.
 
 Extend the `gpui` imports with `FocusHandle, Focusable, ScrollStrategy, UniformListScrollHandle`.
 
-- [ ] **Step 4: Handle the keys**
+- [x] **Step 4: Handle the keys**
 
-Add to `impl HistoryView`:
+The list shows labels between revisions, so the keys walk the rows, not only the revisions. Add to `impl HistoryView` before `configure_retention`:
 
 ```rust
+    /// The selected row's position in the list, counting labels.
+    fn selected_row(&self) -> Option<usize> {
+        let selected = match (self.selected, self.selected_label) {
+            (Some(index), _) => TimelineRow::Revision(index),
+            (None, Some(timestamp)) => TimelineRow::Label(
+                self.labels
+                    .iter()
+                    .position(|label| label.timestamp_nanos == timestamp)?,
+            ),
+            (None, None) => return None,
+        };
+        self.rows.iter().position(|row| *row == selected)
+    }
+
+    fn scroll_to_selection(&self) {
+        if let Some(row) = self.selected_row() {
+            self.timeline_scroll
+                .scroll_to_item(row, ScrollStrategy::Nearest);
+        }
+    }
+
+    fn select_row(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match self.rows.get(row) {
+            Some(TimelineRow::Revision(index)) => self.select(*index, window, cx),
+            Some(TimelineRow::Label(index)) => {
+                let timestamp = self.labels[*index].timestamp_nanos;
+                self.select_label(timestamp, window, cx);
+            }
+            None => {}
+        }
+    }
+
     fn select_adjacent(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.entries.is_empty() {
+        if self.busy || self.rows.is_empty() {
             return;
         }
-        let last = self.entries.len() - 1;
-        let current = self.selected.unwrap_or(0);
-        let next = if step < 0 {
-            current.saturating_sub(step.unsigned_abs())
-        } else {
-            current.saturating_add(step as usize)
+        // With nothing selected, a step down starts at the first row and a step up at the last.
+        let current = match self.selected_row() {
+            Some(row) => row as isize,
+            None if step < 0 => self.rows.len() as isize,
+            None => -1,
         };
-        self.select(next.min(last), window, cx);
+        let last = self.rows.len() as isize - 1;
+        self.select_row((current + step).clamp(0, last) as usize, window, cx);
     }
 
     fn select_edge(&mut self, first: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.entries.is_empty() {
+        if self.busy || self.rows.is_empty() {
             return;
         }
-        let index = if first {
-            0
-        } else {
-            self.entries.len() - 1
-        };
-        self.select(index, window, cx);
+        let row = if first { 0 } else { self.rows.len() - 1 };
+        self.select_row(row, window, cx);
     }
 
+    /// Enter does what the focused field is for, and restores otherwise.
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_input.read(cx).focus_handle(cx).is_focused(window) {
+        let focused = |editor: &Entity<Editor>| editor.read(cx).focus_handle(cx).is_focused(window);
+        if focused(&self.search_input) {
             self.refresh(window, cx);
-        } else if self.label_input.read(cx).focus_handle(cx).is_focused(window) {
+        } else if focused(&self.label_input) {
             self.put_label(window, cx);
+        } else if focused(&self.retention_input) {
+            self.configure_retention(window, cx);
+        } else if self.selected_label.is_some() {
+            self.restore_scope(window, cx);
         } else {
             self.restore(None, window, cx);
         }
     }
 ```
 
-In `render`, extend the root element. `v_flex()` becomes:
+`confirm` also runs the retention change when that field has the focus, and a selected label row restores to that point in time.
+
+Replace `impl Render for HistoryView` and add the render methods before it:
 
 ```rust
+impl Focusable for HistoryView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl HistoryView {
+    /// The selection can be written back as a whole file.
+    fn can_restore(&self) -> bool {
+        !self.busy
+            && self.compare_to.is_none()
+            && self
+                .preview
+                .as_ref()
+                .is_some_and(|preview| preview.historical_bytes.is_some())
+    }
+
+    fn copy_fragment(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(preview) = &self.preview
+            && let Some(hunk) = preview.hunks.get(index)
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                preview.historical[hunk.historical_bytes.clone()].to_owned(),
+            ));
+        }
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = if self.scopes.len() == 1 {
+            format!("Local History · {}", self.scope.display())
+        } else {
+            format!("Local History · {} selected paths", self.scopes.len())
+        };
+        let has_timestamp = self.selected_timestamp().is_some();
+        let point_in_time = self.busy || !has_timestamp;
+        h_flex()
+            .p_2()
+            .gap_2()
+            .child(Label::new(title))
+            .child(
+                Button::new("refresh", "Refresh")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
+            )
+            .child(
+                Button::new("export", "Recover point in time to folder…")
+                    .disabled(point_in_time)
+                    .on_click(cx.listener(|this, _, window, cx| this.export(window, cx))),
+            )
+            .child(
+                Button::new("restore-scope", "Recover point in time…")
+                    .disabled(point_in_time)
+                    .on_click(cx.listener(|this, _, window, cx| this.restore_scope(window, cx))),
+            )
+            .child(
+                Button::new("revert", "Restore selected file")
+                    .disabled(!self.can_restore())
+                    .on_click(cx.listener(|this, _, window, cx| this.restore(None, window, cx))),
+            )
+    }
+
+    fn render_fields(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .p_2()
+            .gap_2()
+            .child(div().flex_1().min_w_0().child(self.search_input.clone()))
+            .child(
+                Button::new("search", "Search")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
+            )
+            .child(div().flex_1().min_w_0().child(self.label_input.clone()))
+            .child(
+                Button::new("put-label", "Put label")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.put_label(window, cx))),
+            )
+    }
+
+    fn render_retention(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_timestamp = self.selected_timestamp().is_some();
+        let pinned = self.patch_base.is_some();
+        h_flex()
+            .p_2()
+            .gap_2()
+            .child(Label::new("Retention (calendar days; 0 = off)"))
+            .child(div().w(gpui::px(100.)).child(self.retention_input.clone()))
+            .child(
+                Button::new("retention", "Apply")
+                    .disabled(self.busy)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.configure_retention(window, cx)),
+                    ),
+            )
+            .child(
+                Button::new(
+                    "pin-patch",
+                    if pinned {
+                        "Clear patch base"
+                    } else {
+                        "Pin patch base"
+                    },
+                )
+                .disabled(self.busy || (!has_timestamp && !pinned))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.patch_base = if this.patch_base.is_some() {
+                        None
+                    } else {
+                        this.selected_timestamp()
+                    };
+                    cx.notify();
+                })),
+            )
+            .child(
+                Button::new("scope-patch", "Export scope patch…")
+                    .disabled(self.busy || !has_timestamp || !pinned)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.export_scope_patch(window, cx)),
+                    ),
+            )
+    }
+
+    fn render_timeline(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .w(gpui::px(330.))
+            .h_full()
+            .border_r_1()
+            .border_color(cx.theme().colors().border)
+            .child(Label::new("Revision timeline"))
+            .child(
+                uniform_list(
+                    "history-timeline",
+                    self.rows.len(),
+                    cx.processor(|this, range: Range<usize>, _, cx| {
+                        this.render_timeline_rows(range, cx)
+                    }),
+                )
+                .track_scroll(&self.timeline_scroll)
+                .flex_1()
+                .min_h_0(),
+            )
+    }
+
+    fn render_preview_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let comparing = self.compare_to.is_some();
+        let selected = self.selected;
+        h_flex()
+            .p_2()
+            .gap_2()
+            .child(
+                Button::new(
+                    "comparison",
+                    if self.show_diff {
+                        "Side by side"
+                    } else {
+                        "Unified diff"
+                    },
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_diff = !this.show_diff;
+                    cx.notify();
+                })),
+            )
+            .child(
+                Button::new(
+                    "compare-historical",
+                    if comparing {
+                        "Compare with current"
+                    } else {
+                        "Pin revision for comparison"
+                    },
+                )
+                .disabled(self.busy || selected.is_none())
+                .on_click(cx.listener(|this, _, window, cx| this.compare_selected(window, cx))),
+            )
+            .child(
+                Button::new("export-patch", "Create patch…")
+                    .disabled(self.busy || self.preview.is_none())
+                    .on_click(cx.listener(|this, _, window, cx| this.export_patch(window, cx))),
+            )
+            .child(
+                Button::new("copy-version", "Copy revision")
+                    .disabled(self.preview.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(preview) = &this.preview {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                preview.historical.clone(),
+                            ));
+                        }
+                    })),
+            )
+    }
+
+    fn render_comparison(&self, border: Hsla) -> gpui::AnyElement {
+        let current_title = if self.compare_to.is_some() {
+            "Pinned historical revision"
+        } else {
+            "Current file"
+        };
+        if self.show_diff {
+            div()
+                .flex_1()
+                .min_h_0()
+                .child(self.diff_editor.clone())
+                .into_any_element()
+        } else {
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .border_r_1()
+                        .border_color(border)
+                        .child(Label::new("Historical revision — select text to copy"))
+                        .child(div().flex_1().min_h_0().child(self.old_editor.clone())),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(Label::new(current_title))
+                        .child(div().flex_1().min_h_0().child(self.current_editor.clone())),
+                )
+                .into_any_element()
+        }
+    }
+
+    fn render_fragments(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let can_restore = self.can_restore();
+        div()
+            .id("history-fragments")
+            .max_h(gpui::px(150.))
+            .overflow_y_scroll()
+            .children(
+                self.preview
+                    .iter()
+                    .flat_map(|preview| preview.hunks.iter().enumerate())
+                    .map(|(index, hunk)| {
+                        let lines = format!(
+                            "current lines {}–{} · historical lines {}–{}",
+                            hunk.current_rows.start + 1,
+                            hunk.current_rows.end.max(hunk.current_rows.start + 1),
+                            hunk.historical_rows.start + 1,
+                            hunk.historical_rows.end.max(hunk.historical_rows.start + 1),
+                        );
+                        h_flex()
+                            .p_1()
+                            .gap_2()
+                            .child(Label::new(format!("Change {} · {lines}", index + 1)))
+                            .child(
+                                Button::new(("restore-fragment", index), "Restore fragment")
+                                    .disabled(!can_restore)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.restore(Some(index), window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new(("copy-fragment", index), "Copy fragment").on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.copy_fragment(index, cx);
+                                    }),
+                                ),
+                            )
+                    }),
+            )
+    }
+
+    fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .p_2()
+            .border_t_1()
+            .border_color(cx.theme().colors().border)
+            .child(Label::new(self.status.clone()))
+    }
+}
+
+impl Render for HistoryView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .key_context("LocalHistory")
             .track_focus(&self.focus_handle)
@@ -3366,24 +3782,48 @@ In `render`, extend the root element. `v_flex()` becomes:
             .on_action(cx.listener(|this, _: &menu::SelectLast, window, cx| {
                 this.select_edge(false, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
-                this.confirm(window, cx)
-            }))
+            .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| this.confirm(window, cx)))
             .on_action(cx.listener(|_, _: &menu::Cancel, window, _| window.remove_window()))
             .size_full()
-            .bg(background)
+            .bg(cx.theme().colors().background)
+            .child(self.render_toolbar(cx))
+            .child(self.render_fields(cx))
+            .child(self.render_retention(cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(self.render_timeline(cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.render_preview_toolbar(cx))
+                            .child(self.render_comparison(cx.theme().colors().border))
+                            .child(self.render_fragments(cx)),
+                    ),
+            )
+            .child(self.render_status(cx))
+    }
+}
 ```
 
-`menu` comes from `ui::prelude::*`, which the file already imports. The global keymap binds up, down, pageup, pagedown, enter and escape to these actions, so no keymap file changes.
+`menu` comes from the `menu` crate, which `editor` already depends on. The shipped keymap binds up, down, pageup, pagedown, enter and escape to these actions without a context condition, so no keymap file changes. Tab is bound the same way, so it moves through the list as in every other Zed menu.
 
-Give the timeline list a scroll handle: `uniform_list(...).track_scroll(self.timeline_scroll.clone())` before `.flex_1()`.
-
-- [ ] **Step 5: Run the tests**
+- [x] **Step 5: Run the tests**
 
 Run: `VIEW-TESTS`
-Expected: both new tests pass; earlier tests still pass. If `simulate_keystrokes("down")` does nothing, the root element is not on the focus path: check that `track_focus(&self.focus_handle)` is on the root `v_flex` and that `Focusable` is implemented.
+Expected: all fifteen view tests pass.
 
-- [ ] **Step 6: Commit**
+Facts the tests rely on:
+
+- Unit tests do not load the keymaps the app ships with. A test that simulates keystrokes calls `load_default_keymap(cx)` after `harness`.
+- `Editor::single_line` does not consume Enter, so `menu::Confirm` reaches the window's root while a field has the focus.
+- A test that checks that the window closed must drop its own `Entity<HistoryView>` first.
+
+- [x] **Step 6: Commit**
 
 ```bash
 cargo fmt --all
@@ -3394,7 +3834,6 @@ Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
 ```
 
 ---
-
 ### Task 10: Refresh keeps what the user typed; states, retention and names are clear
 
 **Files:**
