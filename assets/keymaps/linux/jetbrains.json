@@ -14,12 +14,38 @@
       "f9": "debugger::Continue",
       "shift-f9": "debugger::Start",
       "alt-shift-f9": "debugger::Start",
+      "alt-f9": "debugger::RunToCursor",
+    },
+  },
+  {
+    // IntelliJ IDEA shortcuts that have no counterpart in Zed. They are bound to unrelated
+    // default actions, which would run when nothing else handles the key.
+    "context": "Editor && !AgentPanel",
+    "bindings": {
+      "ctrl-[": null, // Move Caret to Code Block Start
+      "ctrl-]": null, // Move Caret to Code Block End
+      "ctrl-shift-[": null, // Move Caret to Code Block Start with Selection
+      "ctrl-shift-]": null, // Move Caret to Code Block End with Selection
+      "ctrl-{": null, // Move Caret to Code Block Start with Selection
+      "ctrl-}": null, // Move Caret to Code Block End with Selection
+      "ctrl-shift-\\": null, // Go to Endpoint
+      "ctrl-|": null, // Go to Endpoint
+      "ctrl-shift-;": null, // Recent Tests
+      "ctrl-shift-l": null, // Find Previous: F3 and Shift+F3 are bound
+      "ctrl-shift-e": null, // Recent Locations
+      "ctrl-alt-shift-left": null, // Move Element Left
+      "ctrl-alt-shift-right": null, // Move Element Right
+      "shift-alt-left": null, // Compare Previous File
+      "shift-alt-right": null, // Compare Next File
+      "alt-shift-o": null, // Show Options Popup for In-Place Refactoring
+      "ctrl-h": null, // Type Hierarchy
+      "ctrl-u": null, // Go to Super Method
+      "f12": null, // Jump to Last Tool Window
     },
   },
   {
     "context": "Editor",
     "bindings": {
-      "ctrl->": ["zed::IncreaseBufferFontSize", { "persist": true }],
       "ctrl-<": ["zed::DecreaseBufferFontSize", { "persist": true }],
       "ctrl-shift-j": "editor::JoinLines",
       "ctrl-d": "editor::DuplicateSelection",
@@ -27,21 +53,34 @@
       "ctrl-m": "editor::ScrollCursorCenter",
       "ctrl-pagedown": "editor::MovePageDown",
       "ctrl-pageup": "editor::MovePageUp",
-      // "ctrl-alt-shift-b": "editor::SelectToPreviousWordStart",
+      "ctrl-shift-up": "editor::MoveLineUp", // Move Statement Up
+      "ctrl-shift-down": "editor::MoveLineDown", // Move Statement Down
+      "ctrl-shift-pageup": "editor::SelectPageUp",
+      "ctrl-shift-pagedown": "editor::SelectPageDown",
+      "ctrl-.": "editor::FoldSelectedRanges", // Fold Selection
       "ctrl-alt-enter": "editor::NewlineAbove",
       "shift-enter": "editor::NewlineBelow",
-      // "ctrl--": "editor::Fold", // TODO: `ctrl-numpad--` (numpad not implemented)
-      // "ctrl-+": "editor::UnfoldLines", // TODO: `ctrl-numpad+` (numpad not implemented)
       "alt-shift-g": "editor::SplitSelectionIntoLines",
       "alt-j": ["editor::SelectNext", { "replace_newest": false }],
-      "alt-shift-j": ["editor::SelectPrevious", { "replace_newest": false }],
+      "alt-shift-j": "editor::UndoSelection",
+      "ctrl-alt-shift-j": "editor::SelectAllMatches",
       "ctrl-/": ["editor::ToggleComments", { "advance_downwards": true, "comment_empty_lines": true }],
+      "ctrl-shift-/": "editor::ToggleBlockComments",
       "ctrl-w": "editor::SelectLargerSyntaxNode",
       "ctrl-shift-w": "editor::SelectSmallerSyntaxNode",
       "shift-alt-up": "editor::MoveLineUp",
       "shift-alt-down": "editor::MoveLineDown",
       "ctrl-alt-l": "editor::Format",
       "ctrl-alt-o": "editor::OrganizeImports",
+      "ctrl-alt-i": "editor::AutoIndent",
+      "ctrl-alt-space": "editor::ShowCompletions", // Second Basic Completion
+      "ctrl-alt-;": "editor::ShowCharacterPalette", // Emoji and Symbols
+      "ctrl-alt-t": "editor::ToggleCodeActions", // Surround With
+      "ctrl-alt-shift-c": "workspace::CopyRelativePath", // Copy Reference
+      "ctrl-shift-i": "editor::Hover", // Quick Definition
+      "ctrl-shift-p": "editor::Hover", // Type Info
+      "ctrl-l": "search::SelectNextMatch", // Find Next
+      "ctrl-shift-m": "editor::MoveToEnclosingBracket", // Move Caret to Matching Brace
       "shift-f6": "editor::Rename",
       "ctrl-alt-left": "pane::GoBack",
       "ctrl-alt-right": "pane::GoForward",
@@ -53,20 +92,43 @@
       "ctrl-alt-shift-b": "editor::GoToTypeDefinitionSplit",
       "f2": "editor::GoToDiagnostic",
       "shift-f2": "editor::GoToPreviousDiagnostic",
+      "f11": "editor::ToggleBookmark",
+      "shift-f11": "editor::ViewBookmarks",
+      "ctrl-f11": "editor::ToggleBookmarkWithLabel",
       "ctrl-alt-shift-down": "editor::GoToHunk",
       "ctrl-alt-shift-up": "editor::GoToPreviousHunk",
-      "ctrl-alt-z": "git::Restore",
       "ctrl-home": "editor::MoveToBeginning",
       "ctrl-end": "editor::MoveToEnd",
       "ctrl-shift-home": "editor::SelectToBeginning",
       "ctrl-shift-end": "editor::SelectToEnd",
-      "alt-left": "editor::MoveToPreviousSubwordStart",
-      "alt-right": "editor::MoveToNextSubwordEnd",
-      "shift-alt-left": "editor::SelectToPreviousSubwordStart",
-      "shift-alt-right": "editor::SelectToNextSubwordEnd",
+      "alt-left": "pane::ActivatePreviousItem", // Select Previous Tab
+      "alt-right": "pane::ActivateNextItem", // Select Next Tab
       "ctrl-f8": "editor::ToggleBreakpoint",
       "ctrl-shift-f8": "editor::EditLogBreakpoint",
       "ctrl-shift-u": "editor::ToggleCase",
+    },
+  },
+  {
+    // The agent thread binds `ctrl--` to going back.
+    "context": "Editor && !AcpThread",
+    "bindings": {
+      "ctrl-=": "editor::UnfoldLines", // Expand
+      "ctrl-+": "editor::UnfoldAll", // Expand All
+      "ctrl-shift-=": "editor::UnfoldAll", // Expand All, Windows spelling
+      "ctrl--": "editor::Fold", // Collapse
+      "ctrl-_": "editor::FoldAll", // Collapse All
+      "ctrl-shift--": "editor::FoldAll", // Collapse All, Windows spelling
+      "ctrl->": "editor::Fold", // Fold Code Block
+      "ctrl-shift-.": "editor::Fold", // Fold Code Block, Windows spelling
+      "ctrl-alt-up": "editor::GoToPreviousDocumentHighlight", // Previous Highlighted Usage
+      "ctrl-alt-down": "editor::GoToNextDocumentHighlight", // Next Highlighted Usage
+    },
+  },
+  {
+    // The stash diff and the git panel bind `ctrl-shift-space` to staging actions.
+    "context": "Editor && !StashDiff && !GitPanel",
+    "bindings": {
+      "ctrl-shift-space": "editor::ShowCompletions", // Type-Matching Completion
     },
   },
   {
@@ -76,7 +138,6 @@
       "ctrl-r": ["buffer_search::Deploy", { "replace_enabled": true }],
       "ctrl-e": "file_finder::Toggle",
       "ctrl-shift-n": "file_finder::Toggle",
-      "ctrl-alt-n": "file_finder::Toggle",
       "ctrl-g": "go_to_line::Toggle",
       "alt-enter": "editor::ToggleCodeActions",
       "ctrl-space": "editor::ShowCompletions",
@@ -84,6 +145,7 @@
       "ctrl-p": "editor::ShowSignatureHelp",
       "ctrl-\\": "assistant::InlineAssist",
       "ctrl-alt-h": "call_hierarchy::ShowIncomingCalls",
+      "alt-shift-c": "editor::ShowLocalHistory", // Recent Changes
     },
   },
   {
@@ -116,7 +178,22 @@
   },
   {
     "context": "Workspace",
+    "unbind": {
+      "ctrl-s": "workspace::Save",
+      "ctrl-b": "workspace::ToggleLeftDock", // Go to Declaration: editors keep their own binding
+      "ctrl-alt-b": "workspace::ToggleRightDock", // Go to Implementation: editors keep their own binding
+      "ctrl-shift-b": "outline_panel::ToggleFocus", // Go to Type Declaration: editors keep their own binding
+      "ctrl-t": "project_symbols::Toggle", // Update Project: no writable repository
+      "ctrl-shift-m": "diagnostics::Deploy", // Move Caret to Matching Brace
+      "alt-shift-r": "task::Spawn", // Rerun Tests
+      "f1": "command_palette::Toggle", // Context Help
+      "f6": "workspace::FocusNextPart", // IDEA binds F6 only to refactorings
+      "ctrl-f6": "workspace::FocusNextPart",
+      "f11": "zed::ToggleFullScreen", // Toggle Bookmark: editors keep their own binding
+      "ctrl-shift-`": "workspace::NewTerminal", // Branches, Windows spelling
+    },
     "bindings": {
+      "ctrl-s": "workspace::SaveAll",
       "ctrl-shift-f12": "workspace::ToggleAllDocks",
       "ctrl-shift-r": ["pane::DeploySearch", { "replace_enabled": true }],
       "alt-shift-f10": "task::Spawn",
@@ -125,8 +202,6 @@
       "ctrl-e": "file_finder::Toggle",
       "ctrl-k": "git_panel::FocusEditor",
       "ctrl-shift-n": "file_finder::Toggle",
-      "ctrl-alt-n": "file_finder::Toggle",
-      "ctrl-n": "project_symbols::Toggle",
       "ctrl-shift-a": "command_palette::Toggle",
       "shift shift": "command_palette::Toggle",
       "ctrl-alt-shift-n": "project_symbols::Toggle",
@@ -135,25 +210,47 @@
       "alt-5": "debug_panel::ToggleFocus",
       "alt-6": "diagnostics::Deploy",
       "alt-7": "outline_panel::ToggleFocus",
+      "ctrl-t": "git::Pull", // Update Project
+      "alt-9": "git_panel::ToggleFocus", // Version Control window
+      "alt-4": "terminal_panel::ToggleFocus", // Run window
+      "alt-shift-1": "agent::ToggleFocus", // AI Assistant window
+      "ctrl-shift-`": "git::Branch", // Branches
+      "ctrl-shift-c": "workspace::CopyPath", // Copy Paths
+      "alt-2": null, // Bookmarks window
+      "alt-3": null, // Find window
+      "alt-8": null, // Services window
+      "ctrl-alt-n": null, // Inline: the project panel keeps `project_panel::NewDirectory`
+      "ctrl-shift-p": null, // Type Info: editors keep their own binding
+      "ctrl-alt-;": null, // Emoji and Symbols: editors keep their own binding
+      "ctrl-j": null, // Insert Live Template
+      "ctrl-`": null, // Quick Switch Scheme
+      "ctrl-shift-h": null, // Shelve Silently
+      "ctrl-shift-e": null, // Recent Locations
+      "ctrl-shift-y": null, // Code With Me
     },
   },
   {
-    "context": "Pane", // this is to override the default Pane mappings to switch tabs
+    // this is to override the default Pane mappings to switch tabs
+    "context": "Pane",
     "bindings": {
       "alt-1": "project_panel::ToggleFocus",
       "alt-2": null, // Bookmarks (left dock)
       "alt-3": null, // Find Panel (bottom dock)
-      "alt-4": null, // Run Panel (bottom dock)
       "alt-5": "debug_panel::ToggleFocus",
       "alt-6": "diagnostics::Deploy",
       "alt-7": "outline_panel::ToggleFocus",
+      "alt-4": "terminal_panel::ToggleFocus", // Run window
       "alt-8": null, // Services (bottom dock)
-      "alt-9": null, // Git History (bottom dock)
+      "alt-9": "git_panel::ToggleFocus", // Version Control window
       "alt-0": "git_panel::ToggleFocus",
+      "ctrl-alt-t": null, // Surround With: editors keep their own binding
     },
   },
   {
     "context": "Workspace || Editor",
+    "unbind": {
+      "ctrl-shift-k": "editor::DeleteLine", // Push: no writable repository
+    },
     "bindings": {
       "alt-f12": "terminal_panel::Toggle",
       "ctrl-shift-k": "git::Push",
@@ -177,6 +274,10 @@
       "delete": ["project_panel::Trash", { "skip_prompt": false }],
       "shift-delete": ["project_panel::Delete", { "skip_prompt": false }],
       "shift-f6": "project_panel::Rename",
+      "alt-shift-c": "project_panel::ShowLocalHistory", // Recent Changes
+      "f4": "project_panel::OpenPermanent", // Jump to Source
+      "+": "project_panel::ExpandSelectedEntry",
+      "-": "project_panel::CollapseSelectedEntry",
     },
   },
   {
@@ -184,17 +285,54 @@
     "bindings": {
       "ctrl-shift-t": "workspace::NewTerminal",
       "alt-f12": "workspace::CloseActiveDock",
+      "alt-4": "workspace::CloseActiveDock",
       "ctrl-up": "terminal::ScrollLineUp",
       "ctrl-down": "terminal::ScrollLineDown",
       "shift-pageup": "terminal::ScrollPageUp",
       "shift-pagedown": "terminal::ScrollPageDown",
     },
   },
-  { "context": "GitPanel", "bindings": { "alt-0": "workspace::CloseActiveDock" } },
+  {
+    "context": "Editor",
+    "unbind": {
+      "shift-f10": "editor::OpenContextMenu", // Run: editors open their context menu
+    },
+  },
+  { "context": "GitPanel", "bindings": { "alt-0": "workspace::CloseActiveDock", "alt-9": "workspace::CloseActiveDock" } },
   { "context": "ProjectPanel", "bindings": { "alt-1": "workspace::CloseActiveDock" } },
   { "context": "DebugPanel", "bindings": { "alt-5": "workspace::CloseActiveDock" } },
   { "context": "Diagnostics > Editor", "bindings": { "alt-6": "pane::CloseActiveItem" } },
   { "context": "OutlinePanel", "bindings": { "alt-7": "workspace::CloseActiveDock" } },
+  {
+    // Jump to Source. `f4` starts debugging everywhere else, so the default is unbound below.
+    "context": "Dock",
+    "bindings": {
+      "f4": "editor::ToggleFocus",
+    },
+  },
+  {
+    // No context: the defaults removed here have none either.
+    "unbind": {
+      "f4": "debugger::Start", // Jump to Source
+      "ctrl-f2": "editor::SelectAllMatches", // Stop: no debug session
+      "ctrl-~": "workspace::NewTerminal", // Branches, Linux spelling
+      "ctrl-q": "zed::Quit", // Quick Documentation: editors keep their own binding
+      "ctrl-shift-w": "workspace::CloseWindow", // Shrink Selection: editors keep their own binding
+      "ctrl-alt-i": "dev::ToggleInspector", // Auto-Indent Lines: editors keep their own binding
+      "ctrl-o": "workspace::OpenFiles", // Show Commit Options
+      "ctrl-shift-i": "edit_prediction::ToggleMenu", // Quick Definition: editors keep their own binding
+      "ctrl-shift-c": "collab_panel::ToggleFocus", // Copy Paths
+      "ctrl-shift-alt-c": "editor::DisplayCursorNames", // Copy Reference
+      "alt-shift-i": "dev::ToggleInspector", // Inspect Code
+      "ctrl-alt-shift-p": "dev::ToggleFpsOverlay", // Introduce Functional Parameter
+      "ctrl-alt-shift-s": "workspace::ToggleWorktreeSecurity", // Project Structure
+      "ctrl-=": "zed::IncreaseBufferFontSize", // Expand: font size is `ctrl-<`
+      "ctrl-+": "zed::IncreaseBufferFontSize", // Expand All
+      "ctrl-shift-=": "zed::IncreaseBufferFontSize", // Expand All, Windows spelling
+      "ctrl--": "zed::DecreaseBufferFontSize", // Collapse
+      "ctrl-shift--": "zed::DecreaseBufferFontSize", // Collapse All, Windows spelling
+    },
+  },
   {
     // `ctrl-alt-l` is bound to `editor::Format` (jetbrains "Reformat Code") in
     // the Editor context above, which collides with the default

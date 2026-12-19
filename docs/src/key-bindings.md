@@ -359,7 +359,7 @@ See the [tasks documentation](tasks.md#custom-keybindings-for-tasks) for more.
 
 Zed exposes word and subword motions as separate actions. Word motions stop at whitespace and punctuation boundaries, while subword motions also stop inside identifiers such as `camelCase`, `PascalCase`, and `snake_case`.
 
-The JetBrains base keymap uses editor-local `alt-left` / `alt-right` and `shift-alt-left` / `shift-alt-right` for subword navigation to match JetBrains-style CamelHump navigation. If you use another base keymap and want that behavior, add this to your `keymap.json`:
+On Linux and Windows, the JetBrains base keymap uses editor-local `alt-left` / `alt-right` and `shift-alt-left` / `shift-alt-right` for subword navigation. On macOS those keys move by word, as IntelliJ IDEA does unless "Use CamelHumps words" is on. If you use another base keymap and want subword navigation, add this to your `keymap.json`:
 
 ```json [keymap]
 [

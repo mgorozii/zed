@@ -43,7 +43,7 @@ If you're coming from PyCharm, the fastest way to feel at home is to use the Jet
 
 This maps familiar shortcuts like `Shift Shift` for Search Everywhere, `Cmd+O` for Go to Class, and `Cmd+Shift+A` for Find Action.
 
-In editors, the JetBrains keymap also makes `Alt+Left` / `Alt+Right` and `Shift+Alt+Left` / `Shift+Alt+Right` move and select by subword, so identifiers like `camelCase` and `snake_case` behave like PyCharm's CamelHumps navigation.
+In editors on Linux and Windows, the JetBrains keymap also makes `Alt+Left` / `Alt+Right` and `Shift+Alt+Left` / `Shift+Alt+Right` move and select by subword, so identifiers like `camelCase` and `snake_case` behave like PyCharm's CamelHumps navigation. On macOS they move and select by word, as IntelliJ IDEA does by default.
 
 ## Set Up Editor Preferences
 
@@ -103,8 +103,8 @@ If you chose the JetBrains keymap during onboarding, most of your shortcuts shou
 | Delete Line                   | `Cmd + Backspace`          |
 | Move Line Up/Down             | `Shift + Alt + Up/Down`    |
 | Expand/Shrink Selection       | `Alt + Up/Down`            |
-| Move by subword               | `Alt + Left/Right`         |
-| Select by subword             | `Shift + Alt + Left/Right` |
+| Move by word (macOS) or subword | `Alt + Left/Right`         |
+| Select by word (macOS) or subword | `Shift + Alt + Left/Right` |
 | Comment Line                  | `Cmd + /`                  |
 | Go Back / Forward             | `Cmd + [` / `Cmd + ]`      |
 | Toggle Breakpoint             | `Ctrl + F8`                |
