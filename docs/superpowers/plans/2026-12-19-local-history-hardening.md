@@ -4479,7 +4479,7 @@ git commit -m "docs(local-history): describe bounded capture, recovery and valid
 Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
 ```
 
-- [ ] **Step 4: Update the PR**
+- [ ] **Step 4: Update the PR** (after the push, in Task 12)
 
 Write the body below to `/tmp/pr1-body.md`, replacing the lines in *Verification* with the results recorded in Task 12, then run `gh pr edit 1 --title "Add Local History with durable revisions, diff, labels and point-in-time recovery" --body-file /tmp/pr1-body.md`.
 

@@ -33,9 +33,9 @@ jobs:
         run: rustc --version && cargo --version
       - name: Test durable storage and recovery
         run: cargo test --locked -p project --lib local_history
-      - name: Test synchronous edit capture
-        run: cargo test --locked -p language --lib test_revision_observer_captures_intermediate_edits
-      - name: Test native history diff rendering
-        run: cargo test --locked -p editor --lib test_local_history_diff_blocks_preserve_selectable_source_text
+      - name: Test capture hooks
+        run: cargo test --locked -p project --lib test_local_history
+      - name: Test the history window
+        run: cargo test --locked -p editor --lib local_history_view
       - name: Compile editor and project tree integration
         run: cargo check --locked -p editor -p project_panel
