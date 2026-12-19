@@ -33,7 +33,7 @@ This gives 441 shortcuts for macOS and 401 for Windows. The help page "IntelliJ 
 4. When Zed only approximates the IDEA action, the closest Zed action is bound and the row is marked partial in the parity record.
 5. Shortcuts of the legacy keymaps that IDEA still lists next to the current ones are ignored when the current one is bound: F3 is Toggle Bookmark, not Find Next; Find Next is `cmd-g`.
 6. Shortcuts that IDEA does not bind keep the Zed default, except inside terminals, which keep their own keys for anything they send to the shell.
-7. On macOS a keystroke is spelled the way GPUI reports the key. A shifted letter keeps the shift modifier (`cmd-shift-a`); a shifted punctuation or digit key is reported as the resulting character without shift (`cmd-_` for Shift-Command-Minus, `cmd-{` for Shift-Command-LeftBracket, `cmd-!` for Shift-Command-1, `cmd-?` for Shift-Command-Slash). `cmd-shift-[` never matches a key on a US keyboard. Linux reports the shifted character too; Windows reports the unshifted key with `shift`. Where the two differ, the overlay carries both spellings.
+7. On macOS a keystroke is spelled the way GPUI reports the key. A shifted letter keeps the shift modifier (`cmd-shift-a`); a shifted punctuation or digit key is reported as the resulting character without shift (`cmd-_` for Shift-Command-Minus, `cmd-{` for Shift-Command-LeftBracket, `cmd-!` for Shift-Command-1, `cmd-?` for Shift-Command-Slash, `alt-cmd-~` for Option-Shift-Command-Backtick). `cmd-shift-[` never matches a key on a US keyboard. Linux reports the shifted character too; Windows reports the unshifted key with `shift`. Where the two differ, the overlay carries both spellings.
 
 Rule 1 and rule 2 apply where the IDEA action applies. An action that IDEA offers in an editor only (Go to Declaration, Rename, Reformat) keeps its binding in editors and does nothing elsewhere. Zed-specific surfaces keep their own shortcuts: the agent panel, terminals, the onboarding and welcome screens, and list navigation in panels.
 
@@ -72,8 +72,8 @@ Contexts: "Editor" rows apply to all editors; "full" means `Editor && mode == fu
 | `ctrl-alt-i` | Auto-Indent Lines | `editor::AutoIndent` | nothing |
 | `ctrl-shift-q` | Context Info | `editor::ShowSignatureHelp` | nothing |
 | `ctrl-shift-space`, `ctrl-alt-space` | Type-Matching Completion, Second Basic Completion | `editor::ShowCompletions` (partial) | word completions only; nothing |
-| `ctrl-shift-/`, `cmd-?` | Comment with Block Comment | `editor::ToggleBlockComments` | nothing |
-| `alt-/`, `alt-shift-/` | Cyclic Expand Word | `editor::ShowWordCompletions` (partial) | nothing |
+| `ctrl-?`, `cmd-?` | Comment with Block Comment | `editor::ToggleBlockComments` | nothing |
+| `alt-/`, `alt-?` | Cyclic Expand Word | `editor::ShowWordCompletions` (partial) | nothing |
 | `cmd-enter` (full, outside the agent, diffs, notebooks and search bars) | Split Line | `editor::Newline` (partial: indents) | inserted a line below without splitting |
 | `cmd-y`, `alt-space`, `ctrl-shift-p`, `cmd-f1`, `ctrl-j` | Quick Definition, Expression Type Info, Error Description, Quick Documentation | `editor::Hover` (partial, full for `ctrl-j`); `cmd-y` outside the agent panel and diffs | staged the file and went to the next; selected up; joined lines |
 | `f3`, `alt-f3`, `cmd-f3` | Toggle Bookmark, with Mnemonic, Show All Bookmarks | `editor::ToggleBookmark`, `editor::ToggleBookmarkWithLabel`, `editor::ViewBookmarks` | nothing |
@@ -123,7 +123,7 @@ The subword bindings were removed instead of replaced. Upstream added them in ze
 | `cmd-alt-r` | Workspace | Resume Program | `debugger::Continue`; `unbind` `task::Rerun` | reran a task when no session ran |
 | `alt-f9`, `alt-cmd-9` | none | Run to Cursor, Force Run to Cursor | `debugger::RunToCursor` (partial for the second) | nothing |
 | `f4` | ProjectPanel; Dock | Jump to Source | `project_panel::OpenPermanent`; `editor::ToggleFocus` (partial); `unbind` `debugger::Start` | started debugging |
-| `alt-cmd-`` ` , `alt-shift-cmd-`` ` | none | Next / Previous Project Window | `workspace::ActivateNextWindow`, `workspace::ActivatePreviousWindow` | nothing |
+| `alt-cmd-`` `, `alt-cmd-~` | none | Next / Previous Project Window | `workspace::ActivateNextWindow`, `workspace::ActivatePreviousWindow` | nothing |
 | `alt-tab`, `alt-shift-tab` | `Editor && !edit_prediction` and three more exclusions; Workspace | Next / Previous Splitter | `workspace::ActivateNextPane`, `workspace::ActivatePreviousPane` | showed or accepted an edit prediction |
 | `ctrl-alt-n` | ProjectPanel | New in This Directory | `project_panel::NewFile` | nothing |
 | `+`, `-` | ProjectPanel | Expand / Collapse Tree Node | `project_panel::ExpandSelectedEntry`, `project_panel::CollapseSelectedEntry` | nothing |
