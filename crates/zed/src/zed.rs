@@ -5910,33 +5910,43 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> Vec<String> {
         cx.update(|cx| {
-            let mut bindings =
-                settings::KeymapFile::load_asset_allow_partial_failure(default_keymap, cx).unwrap();
-            for binding in &mut bindings {
-                binding.set_meta(settings::KeybindSource::Default.meta());
-            }
-            let mut base_bindings =
-                settings::KeymapFile::load_asset_allow_partial_failure(base_keymap, cx).unwrap();
-            for binding in &mut base_bindings {
-                binding.set_meta(settings::KeybindSource::Base.meta());
-            }
-            bindings.extend(base_bindings);
-
-            let contexts = context_stack
-                .split(" > ")
-                .map(|context| gpui::KeyContext::parse(context).unwrap())
-                .collect::<Vec<_>>();
-            let keystrokes = keystroke
-                .split_whitespace()
-                .map(|key| gpui::Keystroke::parse_with_os(key, cx.platform_info().os).unwrap())
-                .collect::<Vec<_>>();
-            gpui::Keymap::new(bindings)
-                .bindings_for_input(&keystrokes, &contexts)
-                .0
-                .iter()
-                .map(|binding| binding.action().name().to_string())
-                .collect()
+            keymap_bindings_for(default_keymap, base_keymap, keystroke, context_stack, cx)
         })
+    }
+
+    fn keymap_bindings_for(
+        default_keymap: &str,
+        base_keymap: &str,
+        keystroke: &str,
+        context_stack: &str,
+        cx: &mut App,
+    ) -> Vec<String> {
+        let mut bindings =
+            settings::KeymapFile::load_asset_allow_partial_failure(default_keymap, cx).unwrap();
+        for binding in &mut bindings {
+            binding.set_meta(settings::KeybindSource::Default.meta());
+        }
+        let mut base_bindings =
+            settings::KeymapFile::load_asset_allow_partial_failure(base_keymap, cx).unwrap();
+        for binding in &mut base_bindings {
+            binding.set_meta(settings::KeybindSource::Base.meta());
+        }
+        bindings.extend(base_bindings);
+
+        let contexts = context_stack
+            .split(" > ")
+            .map(|context| gpui::KeyContext::parse(context).unwrap())
+            .collect::<Vec<_>>();
+        let keystrokes = keystroke
+            .split_whitespace()
+            .map(|key| gpui::Keystroke::parse_with_os(key, cx.platform_info().os).unwrap())
+            .collect::<Vec<_>>();
+        gpui::Keymap::new(bindings)
+            .bindings_for_input(&keystrokes, &contexts)
+            .0
+            .iter()
+            .map(|binding| binding.action().name().to_string())
+            .collect()
     }
 
     /// `editor::MoveDown` and `editor::MoveUp` propagate when the cursor doesn't move, which at the
@@ -6028,276 +6038,1080 @@ mod tests {
         }
     }
 
-    /// Resolve the compatibility bindings in realistic context stacks. A wrong
-    /// lower-priority action must not run when the intended action propagates.
-    #[gpui::test]
-    fn test_keymap_compatibility_daily_workflow(cx: &mut TestAppContext) {
-        init_keymap_test(cx);
+    /// One expected resolution of the JetBrains keymaps: the keys pressed, the context stack of
+    /// the focused element, and the candidate actions in dispatch order.
+    type KeymapRow = (&'static str, &'static str, &'static [&'static str]);
 
-        for (default, overlay, key, context, expected, forbidden) in [
-            (
-                "keymaps/default-macos.json",
-                "keymaps/macos/jetbrains.json",
-                "cmd-alt-/",
-                "Workspace > Pane > Editor",
-                "editor::ToggleBlockComments",
-                None,
-            ),
-            (
-                "keymaps/default-macos.json",
-                "keymaps/macos/jetbrains.json",
-                "ctrl-cmd-g",
-                "Workspace > Pane > Editor",
-                "editor::SelectAllMatches",
-                Some("editor::SelectPrevious"),
-            ),
-            (
-                "keymaps/default-macos.json",
-                "keymaps/macos/jetbrains.json",
-                "f1",
-                "Workspace > Pane > Editor",
-                "editor::Hover",
-                None,
-            ),
-            (
-                "keymaps/default-macos.json",
-                "keymaps/macos/jetbrains.json",
-                "cmd-s",
-                "Workspace > Pane > Editor",
-                "workspace::SaveAll",
-                Some("workspace::Save"),
-            ),
-            (
-                "keymaps/default-linux.json",
-                "keymaps/linux/jetbrains.json",
-                "ctrl-shift-/",
-                "Workspace > Pane > Editor",
-                "editor::ToggleBlockComments",
-                None,
-            ),
-            (
-                "keymaps/default-windows.json",
-                "keymaps/linux/jetbrains.json",
-                "ctrl-shift-/",
-                "Workspace > Pane > Editor",
-                "editor::ToggleBlockComments",
-                None,
-            ),
-            (
-                "keymaps/default-linux.json",
-                "keymaps/linux/jetbrains.json",
-                "ctrl-alt-shift-j",
-                "Workspace > Pane > Editor",
-                "editor::SelectAllMatches",
-                None,
-            ),
-            (
-                "keymaps/default-windows.json",
-                "keymaps/linux/jetbrains.json",
-                "ctrl-alt-shift-j",
-                "Workspace > Pane > Editor",
-                "editor::SelectAllMatches",
-                None,
-            ),
-            (
-                "keymaps/default-linux.json",
-                "keymaps/linux/jetbrains.json",
-                "alt-shift-j",
-                "Workspace > Pane > Editor",
-                "editor::UndoSelection",
-                Some("editor::SelectPrevious"),
-            ),
-            (
-                "keymaps/default-windows.json",
-                "keymaps/linux/jetbrains.json",
-                "alt-shift-j",
-                "Workspace > Pane > Editor",
-                "editor::UndoSelection",
-                Some("editor::SelectPrevious"),
-            ),
-            (
-                "keymaps/default-linux.json",
-                "keymaps/linux/jetbrains.json",
-                "ctrl-s",
-                "Workspace > Pane > Editor",
-                "workspace::SaveAll",
-                Some("workspace::Save"),
-            ),
-            (
-                "keymaps/default-windows.json",
-                "keymaps/linux/jetbrains.json",
-                "ctrl-s",
-                "Workspace > Pane > Editor",
-                "workspace::SaveAll",
-                Some("workspace::Save"),
-            ),
-            (
-                "keymaps/default-macos.json",
-                "keymaps/macos/jetbrains.json",
-                "cmd-shift-[",
-                "Workspace > Pane",
-                "pane::ActivatePreviousItem",
-                None,
-            ),
-            (
-                "keymaps/default-macos.json",
-                "keymaps/macos/jetbrains.json",
-                "cmd-shift-]",
-                "Workspace > Pane",
-                "pane::ActivateNextItem",
-                None,
-            ),
-            (
-                "keymaps/default-macos.json",
-                "keymaps/macos/vscode.json",
-                "shift-f12",
-                "Workspace > Pane > Editor",
-                "editor::FindAllReferences",
-                Some("editor::GoToImplementation"),
-            ),
-            (
-                "keymaps/default-linux.json",
-                "keymaps/linux/vscode.json",
-                "shift-f12",
-                "Workspace > Pane > Editor",
-                "editor::FindAllReferences",
-                Some("editor::GoToImplementation"),
-            ),
-            (
-                "keymaps/default-windows.json",
-                "keymaps/linux/vscode.json",
-                "shift-f12",
-                "Workspace > Pane > Editor",
-                "editor::FindAllReferences",
-                None,
-            ),
-            (
-                "keymaps/default-macos.json",
-                "keymaps/macos/vscode.json",
-                "f1",
-                "Workspace",
-                "command_palette::Toggle",
-                None,
-            ),
-            (
-                "keymaps/default-macos.json",
-                "keymaps/macos/vscode.json",
-                "cmd-shift-p",
-                "Workspace",
-                "command_palette::Toggle",
-                None,
-            ),
-            (
-                "keymaps/default-linux.json",
-                "keymaps/linux/vscode.json",
-                "ctrl-shift-p",
-                "Workspace",
-                "command_palette::Toggle",
-                None,
-            ),
-            (
-                "keymaps/default-windows.json",
-                "keymaps/linux/vscode.json",
-                "ctrl-shift-p",
-                "Workspace",
-                "command_palette::Toggle",
-                None,
-            ),
-            (
-                "keymaps/default-macos.json",
-                "keymaps/macos/vscode.json",
-                "cmd-s",
-                "Workspace > Pane > Editor",
-                "workspace::Save",
-                None,
-            ),
-            (
-                "keymaps/default-linux.json",
-                "keymaps/linux/vscode.json",
-                "ctrl-s",
-                "Workspace > Pane > Editor",
-                "workspace::Save",
-                None,
-            ),
-            (
-                "keymaps/default-windows.json",
-                "keymaps/linux/vscode.json",
-                "ctrl-s",
-                "Workspace > Pane > Editor",
-                "workspace::Save",
-                None,
-            ),
-        ] {
-            let bindings = base_keymap_bindings_for(default, overlay, key, context, cx);
-            assert_eq!(
-                bindings.first().map(String::as_str),
-                Some(expected),
-                "{default} + {overlay}: {key} in {context}: {bindings:?}",
-            );
-            if let Some(forbidden) = forbidden {
-                assert!(
-                    !bindings.iter().any(|binding| binding == forbidden),
-                    "{overlay}: {key} must not fall through to {forbidden}: {bindings:?}",
+    /// Resolve `rows` for `base_keymap` layered over `default_keymap` and report every mismatch,
+    /// including action names that no crate registers: the keymap loader drops those silently.
+    fn assert_keymap_rows(
+        default_keymap: &str,
+        base_keymap: &str,
+        rows: &[KeymapRow],
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let action_names: Vec<&'static str> = cx.all_action_names().to_vec();
+            let mut failures = Vec::new();
+            for (keystroke, context_stack, expected) in rows {
+                for name in expected.iter() {
+                    if !action_names.contains(name) {
+                        failures.push(format!(
+                            "{keystroke} in {context_stack}: no action named {name}"
+                        ));
+                    }
+                }
+                let actual = keymap_bindings_for(
+                    default_keymap,
+                    base_keymap,
+                    keystroke,
+                    context_stack,
+                    cx,
                 );
+                if actual != *expected {
+                    failures.push(format!(
+                        "{base_keymap}: {keystroke} in {context_stack}: expected {expected:?}, resolved {actual:?}"
+                    ));
+                }
             }
-        }
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+        });
     }
 
+    /// Every shortcut of IntelliJ IDEA's default keymaps resolves to the action that matches IDEA
+    /// or to nothing, and no unrelated default runs when the first action propagates.
     #[gpui::test]
-    fn test_keymap_compatibility_comment_chords(cx: &mut TestAppContext) {
+    fn test_jetbrains_keymap_matches_intellij_idea(cx: &mut TestAppContext) {
         init_keymap_test(cx);
 
-        for (default, overlay, key, expected) in [
+        const WORKSPACE: &str = "Workspace";
+        const PANE: &str = "Workspace > Pane";
+        const EDITOR: &str = "Workspace > Pane > Editor mode=full";
+        const SEARCH_BAR: &str = "Workspace > Pane > Editor mode=full > BufferSearchBar";
+        const PROJECT_PANEL: &str = "Workspace > Dock > ProjectPanel";
+        const GIT_PANEL: &str = "Workspace > Dock > GitPanel";
+        const TERMINAL: &str = "Workspace > Dock > Terminal";
+        const DEBUG_PANEL: &str = "Workspace > Dock > DebugPanel";
+        const COMMIT_EDITOR: &str = "Workspace > Dock > GitPanel > Editor mode=auto_height";
+        const DIAGNOSTICS: &str = "Workspace > Dock > Diagnostics";
+        const AGENT_PANEL: &str = "Workspace > Dock > AgentPanel";
+        const GIT_DIFF: &str = "Workspace > Pane > GitDiff > Editor mode=full";
+        const NOTEBOOK: &str = "Workspace > Pane > NotebookEditor > Editor mode=full";
+        const PREDICTION: &str = "Workspace > Pane > Editor mode=full edit_prediction=true";
+        const COMMIT_INPUT: &str =
+            "Workspace > Dock > GitPanel CommitEditor > Editor mode=auto_height";
+        const STASH_DIFF: &str = "Workspace > Dock > StashDiff > Editor mode=full";
+        const AGENT_EDITOR: &str = "Workspace > Dock > AgentPanel > AcpThread > Editor mode=full";
+        const SEARCH_INPUT: &str =
+            "Workspace > Pane > Editor mode=full > BufferSearchBar > Editor mode=auto_height";
+
+        let macos_rows: &[KeymapRow] = &[
             (
-                "keymaps/default-macos.json",
-                "keymaps/macos/vscode.json",
-                "cmd-k cmd-c",
-                "editor::AddLineComments",
+                "cmd-shift-up",
+                EDITOR,
+                &["editor::MoveLineUp", "editor::SelectToBeginning"],
             ),
             (
-                "keymaps/default-macos.json",
-                "keymaps/macos/vscode.json",
-                "cmd-k cmd-u",
-                "editor::RemoveLineComments",
+                "cmd-shift-down",
+                EDITOR,
+                &["editor::MoveLineDown", "editor::SelectToEnd"],
             ),
             (
-                "keymaps/default-linux.json",
-                "keymaps/linux/vscode.json",
-                "ctrl-k ctrl-c",
-                "editor::AddLineComments",
+                "cmd-up",
+                EDITOR,
+                &[
+                    "editor::LineUp",
+                    "editor::MoveToBeginning",
+                    "menu::SelectFirst",
+                ],
             ),
             (
-                "keymaps/default-linux.json",
-                "keymaps/linux/vscode.json",
-                "ctrl-k ctrl-u",
-                "editor::RemoveLineComments",
+                "cmd-up",
+                TERMINAL,
+                &[
+                    "terminal::ScrollLineUp",
+                    "terminal::ScrollPageUp",
+                    "menu::SelectFirst",
+                ],
+            ),
+            ("cmd-up", WORKSPACE, &["menu::SelectFirst"]),
+            (
+                "cmd-down",
+                EDITOR,
+                &["editor::LineDown", "editor::MoveToEnd", "menu::SelectLast"],
+            ),
+            ("cmd-down", WORKSPACE, &["menu::SelectLast"]),
+            ("cmd-=", EDITOR, &["editor::UnfoldLines"]),
+            ("cmd-=", WORKSPACE, &[]),
+            ("cmd-=", PROJECT_PANEL, &[]),
+            ("cmd-+", EDITOR, &["editor::UnfoldAll"]),
+            ("cmd--", EDITOR, &["editor::Fold"]),
+            ("cmd-_", EDITOR, &["editor::FoldAll"]),
+            (
+                "cmd->",
+                EDITOR,
+                &["editor::Fold", "agent::AddSelectionToThread"],
             ),
             (
-                "keymaps/default-windows.json",
-                "keymaps/linux/vscode.json",
-                "ctrl-k ctrl-c",
-                "editor::AddLineComments",
+                "cmd-.",
+                EDITOR,
+                &["editor::FoldSelectedRanges", "editor::ToggleCodeActions"],
+            ),
+            ("cmd-alt-=", EDITOR, &["editor::UnfoldRecursive"]),
+            ("cmd-alt--", EDITOR, &["editor::FoldRecursive"]),
+            (
+                "cmd-f8",
+                EDITOR,
+                &["editor::ToggleBreakpoint", "editor::GoToHunk"],
             ),
             (
-                "keymaps/default-windows.json",
-                "keymaps/linux/vscode.json",
-                "ctrl-k ctrl-u",
-                "editor::RemoveLineComments",
+                "ctrl-shift-up",
+                EDITOR,
+                &[
+                    "editor::GoToPreviousSymbol",
+                    "editor::SelectToStartOfParagraph",
+                ],
             ),
-        ] {
-            let bindings = base_keymap_bindings_for(
-                default,
-                overlay,
-                key,
-                "Workspace > Pane > Editor",
+            (
+                "ctrl-shift-down",
+                EDITOR,
+                &["editor::GoToNextSymbol", "editor::SelectToEndOfParagraph"],
+            ),
+            ("cmd-shift-pageup", EDITOR, &["editor::SelectPageUp"]),
+            ("cmd-shift-pagedown", EDITOR, &["editor::SelectPageDown"]),
+            (
+                "cmd-alt-up",
+                EDITOR,
+                &[
+                    "editor::GoToPreviousDocumentHighlight",
+                    "editor::AddSelectionAbove",
+                ],
+            ),
+            (
+                "cmd-alt-down",
+                EDITOR,
+                &[
+                    "editor::GoToNextDocumentHighlight",
+                    "editor::AddSelectionBelow",
+                ],
+            ),
+            (
+                "ctrl-alt-up",
+                EDITOR,
+                &["editor::GoToPreviousDocumentHighlight"],
+            ),
+            ("ctrl-alt-up", TERMINAL, &["pane::SplitUp"]),
+            (
+                "ctrl-alt-down",
+                EDITOR,
+                &["editor::GoToNextDocumentHighlight"],
+            ),
+            ("ctrl-alt-down", TERMINAL, &["pane::SplitDown"]),
+            ("ctrl-alt-i", EDITOR, &["editor::AutoIndent"]),
+            ("ctrl-shift-q", EDITOR, &["editor::ShowSignatureHelp"]),
+            (
+                "ctrl-shift-space",
+                EDITOR,
+                &["editor::ShowCompletions", "editor::ShowWordCompletions"],
+            ),
+            ("ctrl-shift-space", TERMINAL, &["terminal::ToggleViMode"]),
+            ("ctrl-alt-space", EDITOR, &["editor::ShowCompletions"]),
+            ("ctrl-alt-space", TERMINAL, &[]),
+            (
+                "cmd-enter",
+                EDITOR,
+                &[
+                    "editor::Newline",
+                    "editor::NewlineBelow",
+                    "menu::SecondaryConfirm",
+                ],
+            ),
+            (
+                "cmd-enter",
+                GIT_PANEL,
+                &["git::Commit", "menu::SecondaryConfirm"],
+            ),
+            ("cmd-enter", TERMINAL, &["menu::SecondaryConfirm"]),
+            ("cmd-y", EDITOR, &["editor::Hover", "git::StageAndNext"]),
+            ("cmd-y", PROJECT_PANEL, &[]),
+            ("cmd-y", GIT_PANEL, &[]),
+            ("alt-space", EDITOR, &["editor::Hover"]),
+            ("cmd-f1", EDITOR, &["editor::Hover"]),
+            (
+                "ctrl-shift-p",
+                EDITOR,
+                &["editor::Hover", "editor::SelectUp"],
+            ),
+            ("ctrl-j", EDITOR, &["editor::Hover", "editor::JoinLines"]),
+            ("f3", EDITOR, &["editor::ToggleBookmark"]),
+            ("alt-f3", EDITOR, &["editor::ToggleBookmarkWithLabel"]),
+            ("cmd-f3", EDITOR, &["editor::ViewBookmarks"]),
+            ("cmd-alt-t", EDITOR, &["editor::ToggleCodeActions"]),
+            ("cmd-alt-t", PANE, &[]),
+            ("cmd-shift-c", WORKSPACE, &["workspace::CopyPath"]),
+            ("cmd-shift-c", EDITOR, &["workspace::CopyPath"]),
+            ("cmd-shift-c", PROJECT_PANEL, &["workspace::CopyPath"]),
+            ("cmd-alt-shift-c", EDITOR, &["workspace::CopyRelativePath"]),
+            (
+                "ctrl-shift-b",
+                EDITOR,
+                &["editor::GoToTypeDefinition", "editor::SelectLeft"],
+            ),
+            ("cmd-?", EDITOR, &["editor::ToggleBlockComments"]),
+            ("cmd-?", WORKSPACE, &[]),
+            ("ctrl-?", EDITOR, &["editor::ToggleBlockComments"]),
+            ("cmd-alt-;", EDITOR, &["editor::ShowCharacterPalette"]),
+            ("cmd-alt-;", WORKSPACE, &[]),
+            ("ctrl-d", EDITOR, &["debugger::Start", "editor::Delete"]),
+            ("ctrl-d", TERMINAL, &[]),
+            (
+                "alt-left",
+                EDITOR,
+                &[
+                    "editor::MoveToPreviousWordStart",
+                    "pane::ActivatePreviousItem",
+                ],
+            ),
+            ("alt-left", TERMINAL, &["terminal::SendText"]),
+            (
+                "alt-right",
+                EDITOR,
+                &["editor::MoveToNextWordEnd", "pane::ActivateNextItem"],
+            ),
+            (
+                "alt-shift-left",
+                EDITOR,
+                &["editor::SelectToPreviousWordStart"],
+            ),
+            ("alt-shift-right", EDITOR, &["editor::SelectToNextWordEnd"]),
+            (
+                "ctrl-alt-b",
+                EDITOR,
+                &[
+                    "editor::MoveToPreviousWordStart",
+                    "editor::MoveToPreviousSubwordStart",
+                ],
+            ),
+            (
+                "ctrl-alt-f",
+                EDITOR,
+                &["editor::MoveToNextWordEnd", "editor::MoveToNextSubwordEnd"],
+            ),
+            (
+                "ctrl-alt-shift-f",
+                EDITOR,
+                &[
+                    "editor::SelectToNextWordEnd",
+                    "editor::SelectToNextSubwordEnd",
+                ],
+            ),
+            ("ctrl-left", EDITOR, &["pane::ActivatePreviousItem"]),
+            ("ctrl-left", SEARCH_BAR, &["pane::ActivatePreviousItem"]),
+            ("ctrl-left", PANE, &[]),
+            ("ctrl-right", EDITOR, &["pane::ActivateNextItem"]),
+            ("ctrl-right", SEARCH_BAR, &["pane::ActivateNextItem"]),
+            ("alt-tab", WORKSPACE, &["workspace::ActivateNextPane"]),
+            ("alt-tab", PANE, &["workspace::ActivateNextPane"]),
+            (
+                "alt-tab",
+                EDITOR,
+                &[
+                    "workspace::ActivateNextPane",
+                    "editor::ShowEditPrediction",
+                    "workspace::ActivateNextPane",
+                ],
+            ),
+            ("alt-tab", TERMINAL, &["workspace::ActivateNextPane"]),
+            (
+                "alt-shift-tab",
+                EDITOR,
+                &[
+                    "workspace::ActivatePreviousPane",
+                    "workspace::ActivatePreviousPane",
+                ],
+            ),
+            ("alt-shift-tab", PANE, &["workspace::ActivatePreviousPane"]),
+            ("ctrl-shift-r", EDITOR, &["task::Spawn"]),
+            ("ctrl-shift-d", EDITOR, &["debugger::Start"]),
+            (
+                "ctrl-alt-d",
+                EDITOR,
+                &["debugger::Start", "editor::DeleteToNextSubwordEnd"],
+            ),
+            (
+                "alt-/",
+                EDITOR,
+                &[
+                    "editor::ShowWordCompletions",
+                    "which_key::ShowPendingBindings",
+                ],
+            ),
+            ("alt-/", WORKSPACE, &["which_key::ShowPendingBindings"]),
+            ("alt-?", EDITOR, &["editor::ShowWordCompletions"]),
+            ("alt-shift-c", EDITOR, &["editor::ShowLocalHistory"]),
+            (
+                "alt-shift-c",
+                PROJECT_PANEL,
+                &["project_panel::ShowLocalHistory"],
+            ),
+            (
+                "cmd-shift-f8",
+                EDITOR,
+                &["debug_panel::ToggleFocus", "editor::GoToPreviousHunk"],
+            ),
+            ("f6", WORKSPACE, &["debugger::Pause"]),
+            ("f6", EDITOR, &["debugger::Pause"]),
+            ("shift-f6", WORKSPACE, &[]),
+            ("shift-f6", EDITOR, &["editor::Rename"]),
+            ("shift-f6", PROJECT_PANEL, &["project_panel::Rename"]),
+            ("cmd-;", EDITOR, &[]),
+            ("cmd-;", WORKSPACE, &[]),
+            ("cmd-alt-f12", EDITOR, &[]),
+            ("cmd-alt-[", EDITOR, &[]),
+            ("cmd-alt-]", EDITOR, &[]),
+            ("cmd-delete", EDITOR, &[]),
+            ("cmd-delete", PROJECT_PANEL, &["project_panel::Delete"]),
+            ("cmd-n", EDITOR, &[]),
+            ("cmd-n", WORKSPACE, &[]),
+            ("cmd-n", PROJECT_PANEL, &["project_panel::NewFile"]),
+            ("cmd-n", TERMINAL, &["workspace::NewTerminal"]),
+            ("cmd-u", EDITOR, &[]),
+            ("cmd-ctrl-left", EDITOR, &[]),
+            ("cmd-ctrl-right", EDITOR, &[]),
+            ("cmd-ctrl-up", EDITOR, &[]),
+            ("ctrl-shift-left", EDITOR, &[]),
+            ("ctrl-shift-right", EDITOR, &[]),
+            ("ctrl-h", EDITOR, &[]),
+            ("ctrl-v", EDITOR, &[]),
+            ("f12", EDITOR, &[]),
+            ("shift-f12", EDITOR, &[]),
+            ("cmd-shift-e", EDITOR, &[]),
+            ("cmd-shift-e", WORKSPACE, &[]),
+            ("alt-shift-o", EDITOR, &[]),
+            ("cmd-alt-f", WORKSPACE, &[]),
+            ("cmd-alt-f", EDITOR, &[]),
+            ("cmd-alt-y", EDITOR, &[]),
+            ("cmd-alt-y", WORKSPACE, &[]),
+            ("cmd-alt-y", GIT_PANEL, &[]),
+            ("cmd-t", WORKSPACE, &["git::Pull"]),
+            ("cmd-t", EDITOR, &["git::Pull"]),
+            ("cmd-t", TERMINAL, &["workspace::NewTerminal", "git::Pull"]),
+            (
+                "cmd-t",
+                DEBUG_PANEL,
+                &["debugger::ToggleThreadPicker", "git::Pull"],
+            ),
+            (
+                "cmd-9",
+                WORKSPACE,
+                &["git_panel::ToggleFocus", "workspace::ActivatePane"],
+            ),
+            (
+                "cmd-9",
+                EDITOR,
+                &["git_panel::ToggleFocus", "workspace::ActivatePane"],
+            ),
+            (
+                "cmd-9",
+                GIT_PANEL,
+                &[
+                    "workspace::CloseActiveDock",
+                    "git_panel::ToggleFocus",
+                    "workspace::ActivatePane",
+                ],
+            ),
+            (
+                "cmd-4",
+                WORKSPACE,
+                &["terminal_panel::ToggleFocus", "workspace::ActivatePane"],
+            ),
+            (
+                "cmd-4",
+                EDITOR,
+                &["terminal_panel::ToggleFocus", "workspace::ActivatePane"],
+            ),
+            (
+                "cmd-4",
+                TERMINAL,
+                &[
+                    "workspace::CloseActiveDock",
+                    "terminal_panel::ToggleFocus",
+                    "workspace::ActivatePane",
+                ],
+            ),
+            ("cmd-2", WORKSPACE, &[]),
+            ("cmd-2", GIT_PANEL, &["git_panel::ActivateHistoryTab"]),
+            ("cmd-3", WORKSPACE, &[]),
+            ("cmd-8", WORKSPACE, &[]),
+            ("cmd-!", WORKSPACE, &["agent::ToggleFocus"]),
+            ("cmd-[", WORKSPACE, &["pane::GoBack"]),
+            (
+                "cmd-[",
+                EDITOR,
+                &["pane::GoBack", "editor::Outdent", "pane::GoBack"],
+            ),
+            ("cmd-]", WORKSPACE, &["pane::GoForward"]),
+            (
+                "cmd-]",
+                EDITOR,
+                &["pane::GoForward", "editor::Indent", "pane::GoForward"],
+            ),
+            (
+                "cmd-alt-left",
+                PANE,
+                &["pane::GoBack", "pane::ActivatePreviousItem", "pane::GoBack"],
+            ),
+            ("cmd-alt-left", PROJECT_PANEL, &["pane::GoBack"]),
+            (
+                "cmd-alt-right",
+                PANE,
+                &[
+                    "pane::GoForward",
+                    "pane::ActivateNextItem",
+                    "pane::GoForward",
+                ],
+            ),
+            ("cmd-alt-right", PROJECT_PANEL, &["pane::GoForward"]),
+            ("alt-f1", WORKSPACE, &["pane::RevealInProjectPanel"]),
+            (
+                "ctrl-r",
+                WORKSPACE,
+                &["task::Spawn", "projects::OpenRecent"],
+            ),
+            (
+                "ctrl-r",
+                TERMINAL,
+                &[
+                    "terminal::SendKeystroke",
+                    "task::Spawn",
+                    "projects::OpenRecent",
+                ],
+            ),
+            (
+                "ctrl-r",
+                DIAGNOSTICS,
+                &[
+                    "diagnostics::ToggleDiagnosticsRefresh",
+                    "task::Spawn",
+                    "projects::OpenRecent",
+                ],
+            ),
+            ("cmd-f2", WORKSPACE, &["debugger::Stop"]),
+            ("cmd-f2", EDITOR, &["debugger::Stop"]),
+            ("cmd-alt-r", WORKSPACE, &["debugger::Continue"]),
+            ("cmd-alt-r", EDITOR, &["debugger::Continue"]),
+            (
+                "cmd-alt-r",
+                PROJECT_PANEL,
+                &["project_panel::RevealInFileManager", "debugger::Continue"],
+            ),
+            (
+                "cmd-alt-r",
+                TERMINAL,
+                &["terminal::RerunTask", "debugger::Continue"],
+            ),
+            ("alt-f9", WORKSPACE, &["debugger::RunToCursor"]),
+            ("alt-cmd-9", WORKSPACE, &["debugger::RunToCursor"]),
+            ("f4", WORKSPACE, &[]),
+            ("f4", EDITOR, &[]),
+            (
+                "f4",
+                PROJECT_PANEL,
+                &["project_panel::OpenPermanent", "editor::ToggleFocus"],
+            ),
+            ("f4", GIT_PANEL, &["editor::ToggleFocus"]),
+            ("f4", TERMINAL, &["editor::ToggleFocus"]),
+            ("alt-cmd-`", WORKSPACE, &["workspace::ActivateNextWindow"]),
+            (
+                "alt-cmd-~",
+                WORKSPACE,
+                &["workspace::ActivatePreviousWindow"],
+            ),
+            ("cmd-shift-k", EDITOR, &["git::Push"]),
+            ("cmd-shift-k", WORKSPACE, &["git::Push"]),
+            ("cmd-b", WORKSPACE, &[]),
+            ("cmd-alt-b", WORKSPACE, &[]),
+            ("cmd-shift-b", WORKSPACE, &[]),
+            ("ctrl-shift-g", WORKSPACE, &[]),
+            ("ctrl-shift-g", EDITOR, &["editor::UndoSelection"]),
+            ("cmd-j", WORKSPACE, &[]),
+            ("cmd-r", WORKSPACE, &[]),
+            ("cmd-r", EDITOR, &["buffer_search::Deploy"]),
+            ("ctrl-`", WORKSPACE, &[]),
+            ("cmd-shift-t", WORKSPACE, &[]),
+            ("cmd-shift-n", WORKSPACE, &[]),
+            ("cmd-shift-h", WORKSPACE, &[]),
+            ("cmd-shift-h", SEARCH_BAR, &[]),
+            ("cmd-shift-m", WORKSPACE, &[]),
+            ("cmd-f6", WORKSPACE, &[]),
+            ("cmd-alt-j", WORKSPACE, &[]),
+            ("ctrl-0", PANE, &[]),
+            ("ctrl-1", PANE, &[]),
+            ("ctrl-9", PANE, &[]),
+            ("cmd-s", EDITOR, &["workspace::SaveAll"]),
+            ("cmd-s", WORKSPACE, &["workspace::SaveAll"]),
+            ("cmd-alt-/", EDITOR, &["editor::ToggleBlockComments"]),
+            ("ctrl-cmd-g", EDITOR, &["editor::SelectAllMatches"]),
+            ("f1", EDITOR, &["editor::Hover"]),
+            ("shift-escape", GIT_PANEL, &["workspace::CloseActiveDock"]),
+            (
+                "cmd-{",
+                PANE,
+                &["pane::ActivatePreviousItem", "pane::ActivatePreviousItem"],
+            ),
+            (
+                "cmd-{",
+                EDITOR,
+                &["pane::ActivatePreviousItem", "pane::ActivatePreviousItem"],
+            ),
+            (
+                "cmd-}",
+                PANE,
+                &["pane::ActivateNextItem", "pane::ActivateNextItem"],
+            ),
+            (
+                "cmd-}",
+                EDITOR,
+                &["pane::ActivateNextItem", "pane::ActivateNextItem"],
+            ),
+            ("shift shift", WORKSPACE, &["command_palette::Toggle"]),
+            (
+                "cmd-alt-n",
+                PROJECT_PANEL,
+                &["project_panel::NewFile", "project_panel::NewDirectory"],
+            ),
+            ("+", PROJECT_PANEL, &["project_panel::ExpandSelectedEntry"]),
+            (
+                "-",
+                PROJECT_PANEL,
+                &["project_panel::CollapseSelectedEntry"],
+            ),
+            ("cmd-ctrl-up", EDITOR, &[]),
+            // Zed-specific surfaces keep their own shortcuts.
+            ("cmd-y", AGENT_EDITOR, &["agent::AllowOnce"]),
+            (
+                "ctrl-alt-up",
+                AGENT_EDITOR,
+                &["agent::ScrollOutputLineUp", "agent::ScrollOutputLineUp"],
+            ),
+            (
+                "ctrl-alt-down",
+                AGENT_EDITOR,
+                &["agent::ScrollOutputLineDown", "agent::ScrollOutputLineDown"],
+            ),
+            (
+                "cmd-enter",
+                AGENT_EDITOR,
+                &[
+                    "agent::ChatWithFollow",
+                    "editor::NewlineBelow",
+                    "menu::SecondaryConfirm",
+                ],
+            ),
+            (
+                "cmd-enter",
+                GIT_DIFF,
+                &[
+                    "git::Commit",
+                    "editor::NewlineBelow",
+                    "menu::SecondaryConfirm",
+                ],
+            ),
+            (
+                "cmd-enter",
+                NOTEBOOK,
+                &[
+                    "notebook::Run",
+                    "editor::NewlineBelow",
+                    "menu::SecondaryConfirm",
+                    "notebook::Run",
+                ],
+            ),
+            (
+                "cmd-enter",
+                SEARCH_INPUT,
+                &["menu::SecondaryConfirm", "editor::NewlineBelow"],
+            ),
+            (
+                "alt-tab",
+                PREDICTION,
+                &[
+                    "editor::AcceptEditPrediction",
+                    "editor::NextEditPrediction",
+                    "workspace::ActivateNextPane",
+                ],
+            ),
+            (
+                "alt-tab",
+                COMMIT_INPUT,
+                &[
+                    "git::GenerateCommitMessage",
+                    "editor::ShowEditPrediction",
+                    "workspace::ActivateNextPane",
+                ],
+            ),
+            (
+                "ctrl-left",
+                SEARCH_INPUT,
+                &[
+                    "editor::MoveToPreviousWordStart",
+                    "pane::ActivatePreviousItem",
+                ],
+            ),
+            (
+                "ctrl-right",
+                SEARCH_INPUT,
+                &["editor::MoveToNextWordEnd", "pane::ActivateNextItem"],
+            ),
+            (
+                "ctrl-shift-space",
+                STASH_DIFF,
+                &["git::PopCurrentStash", "editor::ShowWordCompletions"],
+            ),
+            ("cmd-n", AGENT_PANEL, &["agent::NewThread"]),
+            ("cmd-shift-e", AGENT_PANEL, &["project_panel::ToggleFocus"]),
+        ];
+        assert_keymap_rows(
+            "keymaps/default-macos.json",
+            "keymaps/macos/jetbrains.json",
+            macos_rows,
+            cx,
+        );
+
+        let linux_and_windows_rows: &[KeymapRow] = &[
+            (
+                "ctrl-shift-pageup",
+                EDITOR,
+                &["editor::SelectPageUp", "pane::SwapItemLeft"],
+            ),
+            ("ctrl-shift-pageup", PANE, &["pane::SwapItemLeft"]),
+            (
+                "ctrl-shift-pagedown",
+                EDITOR,
+                &["editor::SelectPageDown", "pane::SwapItemRight"],
+            ),
+            (
+                "ctrl-.",
+                EDITOR,
+                &["editor::FoldSelectedRanges", "editor::ToggleCodeActions"],
+            ),
+            ("ctrl-=", EDITOR, &["editor::UnfoldLines"]),
+            ("ctrl-=", WORKSPACE, &[]),
+            ("ctrl-+", EDITOR, &["editor::UnfoldAll"]),
+            ("ctrl-shift-=", EDITOR, &["editor::UnfoldAll"]),
+            ("ctrl--", EDITOR, &["editor::Fold"]),
+            ("ctrl-_", EDITOR, &["editor::FoldAll"]),
+            ("ctrl-shift--", EDITOR, &["editor::FoldAll"]),
+            ("ctrl-alt-up", TERMINAL, &[]),
+            ("ctrl-alt-i", EDITOR, &["editor::AutoIndent"]),
+            ("ctrl-alt-i", WORKSPACE, &[]),
+            (
+                "ctrl-alt-space",
+                EDITOR,
+                &["editor::ShowCompletions", "editor::ShowCharacterPalette"],
+            ),
+            (
+                "ctrl-alt-space",
+                TERMINAL,
+                &["terminal::ShowCharacterPalette"],
+            ),
+            ("ctrl-alt-;", EDITOR, &["editor::ShowCharacterPalette"]),
+            ("ctrl-alt-;", WORKSPACE, &[]),
+            ("ctrl-alt-t", EDITOR, &["editor::ToggleCodeActions"]),
+            ("ctrl-alt-t", PANE, &[]),
+            ("ctrl-alt-shift-c", EDITOR, &["workspace::CopyRelativePath"]),
+            ("ctrl-shift-i", WORKSPACE, &[]),
+            ("ctrl-shift-p", EDITOR, &["editor::Hover"]),
+            ("ctrl-shift-p", WORKSPACE, &[]),
+            (
+                "ctrl-l",
+                EDITOR,
+                &["search::SelectNextMatch", "editor::SelectLine"],
+            ),
+            (
+                "ctrl-l",
+                SEARCH_BAR,
+                &[
+                    "search::ToggleSelection",
+                    "search::SelectNextMatch",
+                    "editor::SelectLine",
+                ],
+            ),
+            ("ctrl-shift-m", EDITOR, &["editor::MoveToEnclosingBracket"]),
+            ("ctrl-shift-m", WORKSPACE, &[]),
+            (
+                "ctrl-shift-space",
+                EDITOR,
+                &["editor::ShowCompletions", "editor::ShowWordCompletions"],
+            ),
+            ("ctrl-shift-space", TERMINAL, &["terminal::ToggleViMode"]),
+            ("ctrl-shift-space", GIT_PANEL, &["git::UnstageAll"]),
+            (
+                "ctrl-shift-space",
+                COMMIT_EDITOR,
+                &["editor::ShowWordCompletions", "git::UnstageAll"],
+            ),
+            (
+                "ctrl-alt-left",
+                EDITOR,
+                &[
+                    "pane::GoBack",
+                    "editor::MoveToPreviousSubwordStart",
+                    "pane::GoBack",
+                ],
+            ),
+            ("ctrl-alt-left", PANE, &["pane::GoBack"]),
+            ("alt-left", WORKSPACE, &[]),
+            (
+                "ctrl-f8",
+                EDITOR,
+                &["editor::ToggleBreakpoint", "editor::GoToHunk"],
+            ),
+            ("f11", EDITOR, &["editor::ToggleBookmark"]),
+            ("f11", WORKSPACE, &[]),
+            ("shift-f11", EDITOR, &["editor::ViewBookmarks"]),
+            ("ctrl-f11", EDITOR, &["editor::ToggleBookmarkWithLabel"]),
+            ("alt-shift-c", EDITOR, &["editor::ShowLocalHistory"]),
+            ("ctrl-t", WORKSPACE, &["git::Pull"]),
+            ("ctrl-t", EDITOR, &["git::Pull"]),
+            ("ctrl-t", TERMINAL, &["git::Pull"]),
+            (
+                "ctrl-t",
+                DEBUG_PANEL,
+                &["debugger::ToggleThreadPicker", "git::Pull"],
+            ),
+            (
+                "alt-9",
+                WORKSPACE,
+                &["git_panel::ToggleFocus", "workspace::ActivatePane"],
+            ),
+            (
+                "alt-9",
+                EDITOR,
+                &[
+                    "git_panel::ToggleFocus",
+                    "pane::ActivateItem",
+                    "git_panel::ToggleFocus",
+                    "workspace::ActivatePane",
+                ],
+            ),
+            (
+                "alt-9",
+                GIT_PANEL,
+                &[
+                    "workspace::CloseActiveDock",
+                    "git_panel::ToggleFocus",
+                    "workspace::ActivatePane",
+                ],
+            ),
+            (
+                "alt-4",
+                WORKSPACE,
+                &["terminal_panel::ToggleFocus", "workspace::ActivatePane"],
+            ),
+            (
+                "alt-4",
+                EDITOR,
+                &[
+                    "terminal_panel::ToggleFocus",
+                    "pane::ActivateItem",
+                    "terminal_panel::ToggleFocus",
+                    "workspace::ActivatePane",
+                ],
+            ),
+            (
+                "alt-4",
+                TERMINAL,
+                &[
+                    "workspace::CloseActiveDock",
+                    "terminal_panel::ToggleFocus",
+                    "workspace::ActivatePane",
+                ],
+            ),
+            ("alt-2", WORKSPACE, &[]),
+            ("alt-2", GIT_PANEL, &[]),
+            ("alt-3", WORKSPACE, &[]),
+            ("alt-8", WORKSPACE, &[]),
+            ("alt-shift-1", WORKSPACE, &["agent::ToggleFocus"]),
+            ("ctrl-shift-`", WORKSPACE, &["git::Branch"]),
+            ("ctrl-shift-c", WORKSPACE, &["workspace::CopyPath"]),
+            ("ctrl-shift-c", EDITOR, &["workspace::CopyPath"]),
+            (
+                "ctrl-shift-c",
+                TERMINAL,
+                &["terminal::Copy", "workspace::CopyPath"],
+            ),
+            ("ctrl-alt-n", WORKSPACE, &[]),
+            ("ctrl-shift-p", WORKSPACE, &[]),
+            ("ctrl-j", WORKSPACE, &[]),
+            ("ctrl-`", WORKSPACE, &[]),
+            ("ctrl-shift-h", WORKSPACE, &[]),
+            ("ctrl-shift-h", SEARCH_BAR, &[]),
+            ("ctrl-shift-e", WORKSPACE, &[]),
+            ("ctrl-shift-e", EDITOR, &[]),
+            ("ctrl-shift-y", WORKSPACE, &[]),
+            ("ctrl-b", WORKSPACE, &[]),
+            ("ctrl-b", EDITOR, &["editor::GoToDefinition"]),
+            ("ctrl-alt-b", WORKSPACE, &[]),
+            ("ctrl-alt-b", EDITOR, &["editor::GoToImplementation"]),
+            ("ctrl-shift-b", WORKSPACE, &[]),
+            ("ctrl-shift-b", EDITOR, &["editor::GoToTypeDefinition"]),
+            ("ctrl-f6", WORKSPACE, &[]),
+            ("f6", WORKSPACE, &["debugger::Pause"]),
+            ("f6", EDITOR, &["debugger::Pause"]),
+            ("shift-f6", WORKSPACE, &["workspace::FocusPreviousPart"]),
+            (
+                "shift-f6",
+                EDITOR,
+                &["editor::Rename", "workspace::FocusPreviousPart"],
+            ),
+            ("shift-f10", EDITOR, &["task::Spawn"]),
+            (
+                "shift-f10",
+                PROJECT_PANEL,
+                &["project_panel::OpenContextMenu", "task::Spawn"],
+            ),
+            ("ctrl-q", WORKSPACE, &[]),
+            ("ctrl-q", EDITOR, &["editor::Hover"]),
+            ("ctrl-q", TERMINAL, &["terminal::SendKeystroke"]),
+            ("ctrl-o", WORKSPACE, &[]),
+            ("ctrl-o", TERMINAL, &["terminal::SendKeystroke"]),
+            ("alt-shift-i", WORKSPACE, &[]),
+            ("ctrl-alt-shift-p", WORKSPACE, &[]),
+            ("ctrl-alt-shift-s", WORKSPACE, &[]),
+            ("f4", WORKSPACE, &[]),
+            ("f4", EDITOR, &[]),
+            (
+                "f4",
+                PROJECT_PANEL,
+                &["project_panel::OpenPermanent", "editor::ToggleFocus"],
+            ),
+            ("f4", GIT_PANEL, &["editor::ToggleFocus"]),
+            ("f4", TERMINAL, &["editor::ToggleFocus"]),
+            ("ctrl-f2", WORKSPACE, &["debugger::Stop"]),
+            ("ctrl-f2", EDITOR, &["debugger::Stop"]),
+            ("ctrl-[", EDITOR, &[]),
+            ("ctrl-]", EDITOR, &[]),
+            ("ctrl-shift-[", EDITOR, &[]),
+            ("ctrl-|", EDITOR, &[]),
+            ("shift-alt-left", EDITOR, &[]),
+            ("alt-shift-o", EDITOR, &[]),
+            ("ctrl-h", EDITOR, &[]),
+            ("ctrl-h", SEARCH_BAR, &["search::ToggleReplace"]),
+            ("ctrl-u", EDITOR, &[]),
+            ("f12", EDITOR, &[]),
+            ("ctrl-shift-;", EDITOR, &[]),
+            ("ctrl-shift-l", EDITOR, &[]),
+            ("ctrl-shift-l", TERMINAL, &["terminal::Clear"]),
+            ("ctrl-alt-shift-left", EDITOR, &[]),
+            ("alt-f9", WORKSPACE, &["debugger::RunToCursor"]),
+            ("ctrl-{", PANE, &["pane::ActivatePreviousItem"]),
+            ("ctrl-{", EDITOR, &[]),
+            ("ctrl-{", WORKSPACE, &["pane::ActivatePreviousItem"]),
+            ("ctrl-}", PANE, &["pane::ActivateNextItem"]),
+            ("ctrl-}", EDITOR, &[]),
+            ("ctrl-~", WORKSPACE, &["git::Branch"]),
+            ("alt-shift-r", WORKSPACE, &[]),
+            ("f1", WORKSPACE, &[]),
+            ("ctrl-shift-w", EDITOR, &["editor::SelectSmallerSyntaxNode"]),
+            ("ctrl-shift-w", WORKSPACE, &[]),
+            ("ctrl-shift-w", TERMINAL, &["pane::CloseActiveItem"]),
+            (
+                "alt-f12",
+                EDITOR,
+                &["terminal_panel::Toggle", "editor::GoToDefinitionSplit"],
+            ),
+            (
+                "alt-f12",
+                TERMINAL,
+                &["workspace::CloseActiveDock", "terminal_panel::Toggle"],
+            ),
+            ("ctrl-shift-k", EDITOR, &["git::Push"]),
+            ("ctrl-shift-k", WORKSPACE, &["git::Push"]),
+            ("ctrl-s", EDITOR, &["workspace::SaveAll"]),
+            ("ctrl-s", WORKSPACE, &["workspace::SaveAll"]),
+            ("ctrl-alt-shift-j", EDITOR, &["editor::SelectAllMatches"]),
+            ("shift-escape", GIT_PANEL, &["workspace::CloseActiveDock"]),
+            ("shift shift", WORKSPACE, &["command_palette::Toggle"]),
+            ("+", PROJECT_PANEL, &["project_panel::ExpandSelectedEntry"]),
+            (
+                "-",
+                PROJECT_PANEL,
+                &["project_panel::CollapseSelectedEntry"],
+            ),
+        ];
+        for default_keymap in ["keymaps/default-linux.json", "keymaps/default-windows.json"] {
+            assert_keymap_rows(
+                default_keymap,
+                "keymaps/linux/jetbrains.json",
+                linux_and_windows_rows,
                 cx,
             );
-            assert_eq!(
-                bindings.first().map(String::as_str),
-                Some(expected),
-                "{default} + {overlay}: {key}: {bindings:?}",
-            );
         }
+
+        let linux_rows: &[KeymapRow] = &[
+            (
+                "ctrl-shift-up",
+                EDITOR,
+                &["editor::MoveLineUp", "editor::SelectPrevious"],
+            ),
+            (
+                "ctrl-shift-down",
+                EDITOR,
+                &["editor::MoveLineDown", "editor::SelectNext"],
+            ),
+            (
+                "ctrl->",
+                EDITOR,
+                &["editor::Fold", "agent::AddSelectionToThread"],
+            ),
+            ("ctrl-shift-.", EDITOR, &["editor::Fold"]),
+            (
+                "ctrl-alt-up",
+                EDITOR,
+                &["editor::GoToPreviousDocumentHighlight"],
+            ),
+            (
+                "ctrl-alt-down",
+                EDITOR,
+                &["editor::GoToNextDocumentHighlight"],
+            ),
+            ("ctrl-shift-i", EDITOR, &["editor::Hover", "editor::Format"]),
+            (
+                "alt-left",
+                EDITOR,
+                &["pane::ActivatePreviousItem", "pane::ActivatePreviousItem"],
+            ),
+            ("alt-left", PANE, &["pane::ActivatePreviousItem"]),
+            (
+                "alt-right",
+                EDITOR,
+                &["pane::ActivateNextItem", "pane::ActivateNextItem"],
+            ),
+            ("alt-right", PANE, &["pane::ActivateNextItem"]),
+            (
+                "alt-shift-c",
+                PROJECT_PANEL,
+                &["project_panel::ShowLocalHistory"],
+            ),
+            (
+                "ctrl-alt-n",
+                PROJECT_PANEL,
+                &["project_panel::NewDirectory"],
+            ),
+            ("ctrl-shift-/", EDITOR, &["editor::ToggleBlockComments"]),
+        ];
+        assert_keymap_rows(
+            "keymaps/default-linux.json",
+            "keymaps/linux/jetbrains.json",
+            linux_rows,
+            cx,
+        );
+
+        let windows_rows: &[KeymapRow] = &[
+            ("ctrl-shift-up", EDITOR, &["editor::MoveLineUp"]),
+            ("ctrl-shift-down", EDITOR, &["editor::MoveLineDown"]),
+            ("ctrl->", EDITOR, &["editor::Fold"]),
+            (
+                "ctrl-shift-.",
+                EDITOR,
+                &["editor::Fold", "agent::AddSelectionToThread"],
+            ),
+            (
+                "ctrl-alt-up",
+                EDITOR,
+                &[
+                    "editor::GoToPreviousDocumentHighlight",
+                    "editor::AddSelectionAbove",
+                ],
+            ),
+            (
+                "ctrl-alt-down",
+                EDITOR,
+                &[
+                    "editor::GoToNextDocumentHighlight",
+                    "editor::AddSelectionBelow",
+                ],
+            ),
+            ("ctrl-shift-i", EDITOR, &["editor::Hover"]),
+            (
+                "alt-left",
+                EDITOR,
+                &[
+                    "pane::ActivatePreviousItem",
+                    "pane::ActivatePreviousItem",
+                    "pane::GoBack",
+                ],
+            ),
+            (
+                "alt-left",
+                PANE,
+                &["pane::ActivatePreviousItem", "pane::GoBack"],
+            ),
+            (
+                "alt-right",
+                EDITOR,
+                &[
+                    "pane::ActivateNextItem",
+                    "pane::ActivateNextItem",
+                    "pane::GoForward",
+                ],
+            ),
+            (
+                "alt-right",
+                PANE,
+                &["pane::ActivateNextItem", "pane::GoForward"],
+            ),
+            (
+                "alt-shift-c",
+                PROJECT_PANEL,
+                &["project_panel::ShowLocalHistory", "workspace::CopyPath"],
+            ),
+            ("ctrl-alt-n", PROJECT_PANEL, &[]),
+            (
+                "ctrl-shift-/",
+                EDITOR,
+                &["editor::ToggleBlockComments", "agent::ToggleFocus"],
+            ),
+        ];
+        assert_keymap_rows(
+            "keymaps/default-windows.json",
+            "keymaps/linux/jetbrains.json",
+            windows_rows,
+            cx,
+        );
+    }
+
+    /// macOS reports a shifted digit or punctuation key as the resulting character and drops the
+    /// shift modifier, so `cmd-shift-[` never matches. Shift may only modify letters and named keys.
+    #[gpui::test]
+    fn test_jetbrains_keymap_has_no_dead_shift_bindings(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+
+        cx.update(|cx| {
+            let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                "keymaps/macos/jetbrains.json",
+                cx,
+            )
+            .unwrap();
+            let dead: Vec<String> = bindings
+                .iter()
+                .flat_map(|binding| binding.keystrokes())
+                .filter(|keystroke| {
+                    keystroke.modifiers().shift
+                        && keystroke.key().chars().count() == 1
+                        && !keystroke
+                            .key()
+                            .chars()
+                            .all(|character| character.is_ascii_alphabetic())
+                })
+                .map(|keystroke| keystroke.key().to_string())
+                .collect();
+            assert!(
+                dead.is_empty(),
+                "shift combined with a key that is reported without shift: {dead:?}"
+            );
+        });
     }
 
     #[gpui::test]
