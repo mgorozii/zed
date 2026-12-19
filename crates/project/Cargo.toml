@@ -113,6 +113,9 @@ zlog.workspace = true
 zstd.workspace = true
 ztracing.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
 [dev-dependencies]
 client = { workspace = true, features = ["test-support"] }
 collections = { workspace = true, features = ["test-support"] }

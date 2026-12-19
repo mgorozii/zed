@@ -48,12 +48,13 @@ Why these numbers: 1 MiB covers source files and excludes lock files, bundles an
 
 ### D2 Quit
 
-The `on_app_quit` flush stays and is the only drain. On macOS AppKit ends the process inside `Application::run`, so nothing after it can wait. Foreground priority and coalescing keep what is pending at quit down to editor revisions. A durable record costs about 0.4 ms on the owner's machine, so the 200 ms budget covers several hundred pending revisions. A bulk edit followed by quitting within a few seconds can lose intermediate revisions; the saved final state is recorded at the next project open.
+The `on_app_quit` flush stays and is the only drain. On macOS AppKit ends the process inside `Application::run`, so nothing after it can wait. Foreground priority and coalescing keep what is pending at quit down to editor revisions. A record costs well under a millisecond on the owner's machine after D9, so the 200 ms budget covers several hundred pending revisions. A bulk edit followed by quitting within a few seconds can still lose intermediate revisions; the saved final state is recorded at the next project open.
 
 ### D3 Failure isolation
 
 - A failure that belongs to one path (non-UTF-8 path, unreadable or non-regular file) is logged and does not affect labels. Only store-level failures do.
 - `labels()` and `moves_locked()` log and skip a corrupt entry instead of failing the whole listing.
+- A corrupt revision no longer stops capture for its file. Duplicates are detected by the checksum in the file name, so a corrupt revision fails when it is read, exported or restored.
 - A history bucket whose `source-path` is missing, unreadable or inconsistent is logged and skipped by listings and pruning.
 
 ### D4 Capture hooks use buffer events; `language` gets no Local History API
@@ -90,6 +91,10 @@ Remove `Buffer::set_revision_observer` and `language::local_history_patch`. `Buf
 
 `cargo fmt` is applied to the changed files, the clippy lint in the test code is fixed, the writer is initialised with `get_or_init` and replies to cancelled callers are logged with `.log_err()`. `crates/project/LOCAL_HISTORY.md` and the PR description describe the behaviour after this change, including the limits above, and no longer say that tests were never run.
 
+### D9 Records are synced with a plain `fsync`
+
+`File::sync_all` on macOS also flushes the drive's cache (`F_FULLFSYNC`), at about 10 ms per call; a revision made two such calls for the clock and two for the snapshot. Measured on the owner's machine, a record took about 30 ms: the first open of a tree of ten thousand files meant about five minutes of continuous cache flushes, and only a handful of revisions fit into the quit budget. The store now calls `fsync` through `rustix`. Revisions survive an application crash, a kernel panic and a restart. A power loss can lose the revisions of the last few seconds; a revision damaged that way is rejected by its checksum.
+
 ## Testing
 
 Storage (`crates/project/src/local_history.rs`): files above the cap are not captured from the editor or from disk; a revision is dropped only when a newer one for the same path is queued before the next flush, never across a flush; a content observation is parked and does not delay a flush; a deletion is not parked; a creation equal to the previous revision is written once; default retention; a per-path failure does not break a label; a corrupt label, a corrupt move entry and a bucket with a bad `source-path` are skipped; `count_before`.
@@ -117,6 +122,7 @@ On this machine add `-p gpui_platform --features gpui_platform/runtime_shaders` 
 - Event-based capture records one revision per update, not per `edit` call.
 - A file above 1 MiB gets no new revisions. The window says so.
 - The 30-day default prunes an existing store on the first launch without asking. No store exists on the owner's machine yet.
+- A power loss can lose the revisions of the last few seconds (D9).
 - Folder recovery opens one buffer per restored file, so language servers see one `didOpen` per file.
 
 ## Deferred, with the reason

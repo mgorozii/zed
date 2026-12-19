@@ -661,7 +661,7 @@ A corrupt label or move file, a bucket with a broken index, or a creation that r
 **Interfaces:**
 - Produces: `fn Revision::stores(&self, digest: &str, bytes: &[u8]) -> io::Result<bool>` (private); `fn LocalHistory::tracked_sources(&self) -> io::Result<Vec<PathBuf>>` (private); `fn LocalHistory::expired_revisions(&self, source: &Path, cutoff: u128) -> io::Result<Vec<Revision>>` (private); `fn LocalHistory::read_indexed<T: Timestamped>(&self, directory: &str, extension: &str) -> io::Result<Vec<T>>` (private).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```rust
     #[test]
@@ -706,12 +706,12 @@ Rename the existing test `rejects_tampered_source_index_and_path_traversal` to `
         assert!(history.record(&file("src/../outside"), b"bad", 2).is_err());
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run: `STORAGE-TESTS`
 Expected: `creation_equal_to_the_previous_revision_is_not_written_twice` fails (two revisions), `corrupt_label_and_move_records_are_skipped` fails with a checksum error, `skips_a_tampered_source_index_and_rejects_path_traversal` fails with `InvalidData`.
 
-- [ ] **Step 3: Compare duplicates by checksum**
+- [x] **Step 3: Compare duplicates by checksum**
 
 Add to `impl Revision`:
 
@@ -743,7 +743,7 @@ Replace the `let duplicate = match contents { ... };` expression with:
 
 Delete the old `let bytes = contents.unwrap_or_default();` and `let digest = Sha256::digest(bytes);` lines further down and use the string digest in the file name: `directory.join(format!("{timestamp:039}-{digest}.{extension}{suffix}"))`.
 
-- [ ] **Step 4: Skip corrupt labels and moves**
+- [x] **Step 4: Skip corrupt labels and moves**
 
 Replace `labels` and `moves_locked` with:
 
@@ -810,8 +810,8 @@ and to `impl LocalHistory`:
             if !entry.file_type().is_ok_and(|file_type| file_type.is_file()) {
                 continue;
             }
-            let Some(stem) = entry
-                .file_name()
+            let name = entry.file_name();
+            let Some(stem) = name
                 .to_str()
                 .and_then(|name| name.strip_suffix(extension))
             else {
@@ -848,7 +848,21 @@ and to `impl LocalHistory`:
     }
 ```
 
-- [ ] **Step 5: Skip buckets with a broken index**
+- [x] **Step 4b: Recording no longer stops at a corrupt revision**
+
+In `detects_corrupted_snapshot_before_recovery`, replace `assert!(history.record(&path, b"next", 2).is_err());` with:
+
+```rust
+        // Capture goes on; the corrupt revision is reported whenever it is read.
+        history.record(&path, b"next", 2).unwrap();
+        let revisions = history.revisions(&path).unwrap();
+        assert!(revisions[0].read().is_err());
+        assert_eq!(revisions[1].read().unwrap(), b"next");
+```
+
+A duplicate used to be detected by reading the previous snapshot, which also surfaced its corruption. A corrupt revision now fails when it is read, exported or restored, and new revisions keep being recorded.
+
+- [x] **Step 5: Skip buckets with a broken index**
 
 Add to `impl LocalHistory`:
 
@@ -936,19 +950,19 @@ In `prune_before`, replace everything from `let mut removed = 0;` down to (not i
                 removed += 1;
             }
             if !expired.is_empty() {
-                Self::sync_directory(self.directory_for(&source))?;
+                Self::sync_directory(&self.directory_for(&source))?;
             }
         }
 ```
 
 The rest of `prune_before` (labels and moves) stays as it is.
 
-- [ ] **Step 6: Run the tests**
+- [x] **Step 6: Run the tests**
 
 Run: `STORAGE-TESTS`
 Expected: all pass.
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 cargo fmt --all
@@ -957,6 +971,52 @@ git commit -m "fix(local-history): skip corrupt records and compare duplicates b
 
 Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
 ```
+
+---
+
+### Task 2b: Records are synced with a plain `fsync`
+
+Found while timing Task 1: `File::sync_all` on macOS costs about 10 ms per call (`F_FULLFSYNC`), so a revision took about 30 ms and the storage tests 9 seconds instead of 0.3.
+
+**Files:**
+- Modify: `crates/project/src/local_history.rs`, `crates/project/Cargo.toml`, `Cargo.lock`
+
+- [x] **Step 1: Add the dependency**
+
+In `crates/project/Cargo.toml`, before `[dev-dependencies]`:
+
+```toml
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+```
+
+- [x] **Step 2: Sync through one helper**
+
+In `impl LocalHistory`, above `sync_directory`:
+
+```rust
+    /// A plain `fsync`: the data reaches the drive, so it survives a crash or a
+    /// restart. `File::sync_all` would also flush the drive's cache through
+    /// `F_FULLFSYNC` on macOS, which costs about ten milliseconds per call.
+    #[cfg(unix)]
+    fn sync(file: &fs::File) -> io::Result<()> {
+        Ok(rustix::fs::fsync(file)?)
+    }
+
+    #[cfg(not(unix))]
+    fn sync(file: &fs::File) -> io::Result<()> {
+        file.sync_all()
+    }
+```
+
+`sync_directory` calls `Self::sync(&fs::File::open(path)?)?`. Every `temporary.as_file().sync_all()?` in the store (clock, snapshot, source-path, retention, labels, moves, export) becomes `Self::sync(temporary.as_file())?`; in the free function `save_history_patch` it is `LocalHistory::sync(temporary.as_file())?`. The patch file itself keeps `sync_all`.
+
+- [x] **Step 3: Run the storage tests**
+
+Run: `STORAGE-TESTS`
+Expected: all pass in about half a second (they took 9 seconds before).
+
+- [x] **Step 4: Commit** (folded into Task 2)
 
 ---
 

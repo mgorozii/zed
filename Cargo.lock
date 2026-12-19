@@ -14559,6 +14559,7 @@ dependencies = [
  "release_channel",
  "remote",
  "rpc",
+ "rustix",
  "schemars 1.0.4",
  "semver",
  "serde",

@@ -64,6 +64,22 @@ fn timestamp_label(timestamp: u128) -> String {
         .unwrap_or_else(|| timestamp.to_string())
 }
 
+trait Timestamped: serde::de::DeserializeOwned {
+    fn timestamp_nanos(&self) -> u128;
+}
+
+impl Timestamped for HistoryLabel {
+    fn timestamp_nanos(&self) -> u128 {
+        self.timestamp_nanos
+    }
+}
+
+impl Timestamped for HistoryMove {
+    fn timestamp_nanos(&self) -> u128 {
+        self.timestamp_nanos
+    }
+}
+
 #[derive(Debug)]
 pub struct RecoveryPlan {
     pub restore: BTreeMap<PathBuf, Revision>,
@@ -86,6 +102,14 @@ impl Revision {
 
     pub fn is_created(&self) -> bool {
         self.created
+    }
+
+    /// Compares the checksum stored in the file name, so a duplicate costs no decompression.
+    fn stores(&self, digest: &str, bytes: &[u8]) -> io::Result<bool> {
+        Ok(match &self.checksum {
+            Some(checksum) => checksum == digest,
+            None => &self.read()? == bytes,
+        })
     }
 
     pub fn read(&self) -> io::Result<Vec<u8>> {
@@ -254,9 +278,22 @@ impl LocalHistory {
         Ok(lock)
     }
 
+    /// A plain `fsync`: the data reaches the drive, so it survives a crash or a
+    /// restart. `File::sync_all` would also flush the drive's cache through
+    /// `F_FULLFSYNC` on macOS, which costs about ten milliseconds per call.
+    #[cfg(unix)]
+    fn sync(file: &fs::File) -> io::Result<()> {
+        Ok(rustix::fs::fsync(file)?)
+    }
+
+    #[cfg(not(unix))]
+    fn sync(file: &fs::File) -> io::Result<()> {
+        file.sync_all()
+    }
+
     fn sync_directory(path: &Path) -> io::Result<()> {
         #[cfg(unix)]
-        fs::File::open(path)?.sync_all()?;
+        Self::sync(&fs::File::open(path)?)?;
         #[cfg(not(unix))]
         let _ = path;
         Ok(())
@@ -321,7 +358,7 @@ impl LocalHistory {
         };
         let mut temporary = tempfile::NamedTempFile::new_in(&self.root)?;
         write!(temporary, "{timestamp}")?;
-        temporary.as_file().sync_all()?;
+        Self::sync(temporary.as_file())?;
         temporary
             .persist(&clock_path)
             .map_err(|error| error.error)?;
@@ -390,7 +427,7 @@ impl LocalHistory {
         if !source_path.exists() {
             let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
             temporary.write_all(source.as_bytes())?;
-            temporary.as_file().sync_all()?;
+            Self::sync(temporary.as_file())?;
             temporary
                 .persist_noclobber(&source_path)
                 .map_err(|error| error.error)?;
@@ -405,13 +442,13 @@ impl LocalHistory {
             Self::sync_directory(&self.root)?;
         }
 
+        let bytes = contents.unwrap_or_default();
+        let digest = format!("{:x}", Sha256::digest(bytes));
         let revisions = self.revisions(path)?;
         let mut timestamp = timestamp_nanos;
         if let Some(previous) = revisions.last() {
             let duplicate = match contents {
-                Some(bytes) => {
-                    !previous.deleted && (!created || previous.created) && previous.read()? == bytes
-                }
+                Some(bytes) => !previous.deleted && previous.stores(&digest, bytes)?,
                 None => previous.deleted,
             };
             if duplicate {
@@ -427,8 +464,6 @@ impl LocalHistory {
             return Ok(());
         }
         let timestamp = self.reserve_timestamp(timestamp)?;
-        let bytes = contents.unwrap_or_default();
-        let digest = Sha256::digest(bytes);
         let extension = if created {
             "created"
         } else if contents.is_some() {
@@ -445,7 +480,7 @@ impl LocalHistory {
             None
         };
         let suffix = if compressed.is_some() { ".zst" } else { "" };
-        let destination = directory.join(format!("{timestamp:039}-{digest:x}.{extension}{suffix}"));
+        let destination = directory.join(format!("{timestamp:039}-{digest}.{extension}{suffix}"));
         let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
         if let Some(compressed) = compressed {
             temporary.write_all(&(bytes.len() as u64).to_le_bytes())?;
@@ -453,7 +488,7 @@ impl LocalHistory {
         } else {
             temporary.write_all(bytes)?;
         }
-        temporary.as_file().sync_all()?;
+        Self::sync(temporary.as_file())?;
         temporary
             .persist_noclobber(&destination)
             .map_err(|error| error.error)?;
@@ -482,7 +517,7 @@ impl LocalHistory {
         let mut temporary = tempfile::NamedTempFile::new_in(&self.root)?;
         let value = days.map_or_else(|| "unlimited".to_owned(), |days| days.to_string());
         temporary.write_all(value.as_bytes())?;
-        temporary.as_file().sync_all()?;
+        Self::sync(temporary.as_file())?;
         temporary
             .persist(self.root.join(".retention"))
             .map_err(|error| error.error)?;
@@ -494,33 +529,14 @@ impl LocalHistory {
     pub fn prune_before(&self, cutoff: u128) -> io::Result<usize> {
         let _lock = self.lock()?;
         let mut removed = 0;
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let source = match fs::read_to_string(entry.path().join("source-path")) {
-                Ok(source) => PathBuf::from(source),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            if self.directory_for(&source) != entry.path() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "history source index mismatch",
-                ));
-            }
-            let revisions = self.revisions(&source)?;
-            let expired = revisions
-                .iter()
-                .take_while(|revision| revision.timestamp_nanos < cutoff)
-                .count();
-            for revision in revisions.iter().take(expired.saturating_sub(1)) {
+        for source in self.tracked_sources()? {
+            let expired = self.expired_revisions(&source, cutoff)?;
+            for revision in &expired {
                 fs::remove_file(revision.path())?;
                 removed += 1;
             }
-            if expired > 1 {
-                Self::sync_directory(&entry.path())?;
+            if !expired.is_empty() {
+                Self::sync_directory(&self.directory_for(&source))?;
             }
         }
         let directory = self.root.join(".labels");
@@ -596,7 +612,7 @@ impl LocalHistory {
         let digest = Sha256::digest(&bytes);
         let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
         temporary.write_all(&bytes)?;
-        temporary.as_file().sync_all()?;
+        Self::sync(temporary.as_file())?;
         temporary
             .persist_noclobber(directory.join(format!("{timestamp_nanos:039}-{digest:x}.label")))
             .map_err(|error| error.error)?;
@@ -611,39 +627,8 @@ impl LocalHistory {
 
     pub fn labels(&self, scope: &Path) -> io::Result<Vec<HistoryLabel>> {
         let _lock = self.lock()?;
-        let directory = self.root.join(".labels");
-        let entries = match fs::read_dir(directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error),
-        };
         let mut labels = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
-            let name = entry.file_name();
-            let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".label")) else {
-                continue;
-            };
-            let Some((timestamp, digest)) = stem.split_once('-') else {
-                continue;
-            };
-            let bytes = fs::read(entry.path())?;
-            if format!("{:x}", Sha256::digest(&bytes)) != digest {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "history label checksum mismatch",
-                ));
-            }
-            let label: HistoryLabel = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-            if timestamp.parse::<u128>().ok() != Some(label.timestamp_nanos) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "history label timestamp mismatch",
-                ));
-            }
+        for label in self.read_indexed::<HistoryLabel>(".labels", ".label")? {
             if scope.starts_with(&label.scope) || label.scope.starts_with(scope) {
                 labels.push(label);
             }
@@ -687,7 +672,7 @@ impl LocalHistory {
         let digest = Sha256::digest(&bytes);
         let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
         temporary.write_all(&bytes)?;
-        temporary.as_file().sync_all()?;
+        Self::sync(temporary.as_file())?;
         temporary
             .persist_noclobber(directory.join(format!("{timestamp_nanos:039}-{digest:x}.move")))
             .map_err(|error| error.error)?;
@@ -697,42 +682,57 @@ impl LocalHistory {
     }
 
     fn moves_locked(&self) -> io::Result<Vec<HistoryMove>> {
-        let entries = match fs::read_dir(self.root.join(".moves")) {
+        let mut moves = self.read_indexed::<HistoryMove>(".moves", ".move")?;
+        moves.sort_unstable_by_key(|movement| std::cmp::Reverse(movement.timestamp_nanos));
+        Ok(moves)
+    }
+
+    /// Reads `<timestamp>-<digest>.<extension>` records. A corrupt or unreadable
+    /// record is logged and skipped: it must not hide the valid ones.
+    fn read_indexed<T: Timestamped>(&self, directory: &str, extension: &str) -> io::Result<Vec<T>> {
+        let entries = match fs::read_dir(self.root.join(directory)) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error),
         };
-        let mut moves = Vec::new();
+        let mut records = Vec::new();
         for entry in entries {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
+            let Ok(entry) = entry else { continue };
+            if !entry.file_type().is_ok_and(|file_type| file_type.is_file()) {
                 continue;
             }
             let name = entry.file_name();
-            let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".move")) else {
+            let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(extension)) else {
                 continue;
             };
             let Some((timestamp, digest)) = stem.split_once('-') else {
                 continue;
             };
-            let bytes = fs::read(entry.path())?;
-            if format!("{:x}", Sha256::digest(&bytes)) != digest {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "history move checksum mismatch",
-                ));
+            let record: io::Result<T> = (|| {
+                let bytes = fs::read(entry.path())?;
+                if format!("{:x}", Sha256::digest(&bytes)) != digest {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "history record checksum mismatch",
+                    ));
+                }
+                let record = serde_json::from_slice::<T>(&bytes).map_err(io::Error::other)?;
+                if timestamp.parse::<u128>().ok() != Some(record.timestamp_nanos()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "history record timestamp mismatch",
+                    ));
+                }
+                Ok(record)
+            })();
+            match record {
+                Ok(record) => records.push(record),
+                Err(error) => {
+                    log::error!("Local History skipped {}: {error}", entry.path().display());
+                }
             }
-            let movement: HistoryMove = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-            if timestamp.parse::<u128>().ok() != Some(movement.timestamp_nanos) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "history move timestamp mismatch",
-                ));
-            }
-            moves.push(movement);
         }
-        moves.sort_unstable_by_key(|movement| std::cmp::Reverse(movement.timestamp_nanos));
-        Ok(moves)
+        Ok(records)
     }
 
     /// Follow inbound moves backwards. A recorded delete/recreate after a
@@ -876,27 +876,7 @@ impl LocalHistory {
     pub fn timeline_for_scopes(&self, scopes: &[PathBuf]) -> io::Result<Vec<TimelineEntry>> {
         let _lock = self.lock()?;
         let mut timeline = Vec::new();
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let source = match fs::read_to_string(entry.path().join("source-path")) {
-                Ok(source) => PathBuf::from(source),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            if !source.is_absolute()
-                || source
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
-                || self.directory_for(&source) != entry.path()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid history source index",
-                ));
-            }
+        for source in self.tracked_sources()? {
             if scopes.iter().any(|scope| source.starts_with(scope)) {
                 timeline.extend(self.revisions(&source)?.into_iter().map(|revision| {
                     TimelineEntry {
@@ -913,6 +893,54 @@ impl LocalHistory {
                 .then_with(|| a.source.cmp(&b.source))
         });
         Ok(timeline)
+    }
+
+    /// Every tracked source path. A bucket whose index is missing, unreadable
+    /// or inconsistent is logged and skipped: one bad bucket must not hide the rest.
+    fn tracked_sources(&self) -> io::Result<Vec<PathBuf>> {
+        let mut sources = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let source = match fs::read_to_string(entry.path().join("source-path")) {
+                Ok(source) => PathBuf::from(source),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    log::error!("Local History skipped {}: {error}", entry.path().display());
+                    continue;
+                }
+            };
+            if !source.is_absolute()
+                || source
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                || self.directory_for(&source) != entry.path()
+            {
+                log::error!(
+                    "Local History skipped a bucket with an inconsistent source index: {}",
+                    entry.path().display()
+                );
+                continue;
+            }
+            sources.push(source);
+        }
+        Ok(sources)
+    }
+
+    /// Revisions older than the cutoff, except the latest one before it, which
+    /// stays as the per-file anchor.
+    fn expired_revisions(&self, source: &Path, cutoff: u128) -> io::Result<Vec<Revision>> {
+        let revisions = self.revisions(source)?;
+        let expired = revisions
+            .iter()
+            .take_while(|revision| revision.timestamp_nanos < cutoff)
+            .count();
+        Ok(revisions
+            .into_iter()
+            .take(expired.saturating_sub(1))
+            .collect())
     }
 
     pub fn state_at(
@@ -1135,7 +1163,7 @@ pub fn save_history_patch(destination: &Path, patch: &str) -> io::Result<()> {
         .ok_or_else(|| io::Error::other("Patch needs a parent folder"))?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(patch.as_bytes())?;
-    temporary.as_file().sync_all()?;
+    LocalHistory::sync(temporary.as_file())?;
     temporary
         .persist_noclobber(destination)
         .map_err(|error| error.error)?;
@@ -1835,7 +1863,11 @@ mod tests {
             revision.read().unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
-        assert!(history.record(&path, b"next", 2).is_err());
+        // Capture goes on; the corrupt revision is reported whenever it is read.
+        history.record(&path, b"next", 2).unwrap();
+        let revisions = history.revisions(&path).unwrap();
+        assert!(revisions[0].read().is_err());
+        assert_eq!(revisions[1].read().unwrap(), b"next");
         assert!(history.export_at(&path, 1, directory.path()).is_err());
     }
 
@@ -1901,7 +1933,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_tampered_source_index_and_path_traversal() {
+    fn skips_a_tampered_source_index_and_rejects_path_traversal() {
         let directory = tempfile::tempdir().unwrap();
         let history = LocalHistory::new(directory.path().to_owned());
         let path = file("src/a");
@@ -1911,10 +1943,8 @@ mod tests {
             file("elsewhere").to_str().unwrap(),
         )
         .unwrap();
-        assert_eq!(
-            history.timeline(&file("src")).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
+        assert!(history.timeline(&file("src")).unwrap().is_empty());
+        assert_eq!(history.prune_before(2).unwrap(), 0);
         assert!(history.record(&file("src/../outside"), b"bad", 2).is_err());
     }
 
@@ -2545,5 +2575,38 @@ mod tests {
                 .unwrap();
         assert_eq!(label.name, "before refactor");
         assert_eq!(history.labels(&file("project")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn creation_equal_to_the_previous_revision_is_not_written_twice() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let path = file("new.rs");
+        history.record(&path, b"let a = 1;\n", 10).unwrap();
+        history.record_created(&path, b"let a = 1;\n", 20).unwrap();
+        assert_eq!(contents(&history, &path), vec![b"let a = 1;\n".to_vec()]);
+    }
+
+    #[test]
+    fn corrupt_label_and_move_records_are_skipped() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = LocalHistory::new(directory.path().to_owned());
+        let path = file("a");
+        history.record(&path, b"A", 1).unwrap();
+        history.put_label_at(&file("project"), "kept", 2).unwrap();
+        history.record_move_at(&file("old"), &path, 3).unwrap();
+        let zero_digest = "0".repeat(64);
+        for (folder, extension) in [(".labels", "label"), (".moves", "move")] {
+            fs::write(
+                history
+                    .root
+                    .join(folder)
+                    .join(format!("{:039}-{zero_digest}.{extension}", 4)),
+                b"not json",
+            )
+            .unwrap();
+        }
+        assert_eq!(history.labels(&file("project")).unwrap()[0].name, "kept");
+        assert_eq!(history.file_timeline(&path).unwrap().len(), 1);
     }
 }
