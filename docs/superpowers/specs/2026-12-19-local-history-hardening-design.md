@@ -1,6 +1,6 @@
 # Local History: hardening for daily use
 
-Date: 2026-12-19 · PR: mgorozii/zed#1 (`feature/local-history-tdd`) · Status: accepted in the autonomous flow (the user delegates review gates to subagent consultation and merge to the agent once the feature works and is covered by tests)
+Date: 2026-12-19 · PR: mgorozii/zed#1 (`feature/local-history-tdd`) · Status: accepted in the autonomous flow (the user delegates review gates to subagent consultation and merge to the agent once the feature works and is covered by tests). Reviewed by the IDEA power user and Rust staff engineer personas; their findings are folded in.
 
 ## Purpose
 
@@ -29,7 +29,7 @@ Three read-only reviews of the PR (IDEA power user, Rust staff engineer, UX desi
 
 ## Scope
 
-In: capture bounds and scheduling, quit drain, failure isolation, testability seams, capture hooks through buffer events, recovery fixes, the usability fixes listed in D7, tests for all of it, documents and PR hygiene.
+In: capture bounds and scheduling, failure isolation, testability seams, capture hooks through buffer events, recovery fixes, the usability fixes listed in D7, tests for all of it, documents and PR hygiene.
 
 Out (later iterations): Recent Changes, automatic labels for tests and commits, a settings section, Put Label from menus or a Local History submenu, history for a selection, "revert selected and later changes", time-based merging of keystrokes, change-set grouping, window reuse, automatic refresh, capture of git-ignored files, remote projects.
 
@@ -37,58 +37,66 @@ Out (later iterations): Recent Changes, automatic labels for tests and commits, 
 
 ### D1 Capture is bounded and never waits for the baseline
 
-- `MAX_RECORDED_FILE_BYTES` is 1 MiB. Automatic capture (editor revisions and disk observations) skips larger files. Explicit checkpoints taken before a recovery are never skipped, so the pre-restore state of a large file is still saved.
-- The writer serves foreground commands (revisions, labels, moves, flush replies) before baseline disk observations. A disk observation is parked when it is received and served only when no foreground command is queued. Parked observations are dropped when the app quits; the next project open requests them again.
+- `MAX_RECORDED_FILE_BYTES` is 1 MiB. Automatic capture (editor revisions and disk observations) skips larger files before their text is materialized or read. Explicit checkpoints taken before a recovery are never skipped, so the pre-restore state of a large file is still saved.
+- The writer has two classes of commands. Foreground: editor revisions, labels, moves, deletion observations and flush replies, served in arrival order. Baseline: content observations of files on disk. A content observation is parked when it is received and served only when no foreground command is queued. Parked observations are dropped when the app quits; the next project open requests them again. A deletion must never be parked: the next open emits nothing for a file that is already gone, and without the marker a folder recovery would bring the file back.
 - Under backlog the writer drops a revision for a path when a newer revision for the same path is already queued before the next flush or label. Parked observations for the same path are kept once.
 - `flush()` waits for foreground commands only.
-- A file above the cap is not captured from the editor or from a disk observation.
+- A creation observation whose content equals the previous revision is a duplicate and is not written a second time.
 - Default retention is 30 days (was unlimited). `unlimited` and `0` keep their meaning.
 
-Why these numbers: 1 MiB covers source files and excludes lock files, bundles and build output, where a snapshot per keystroke costs megabytes. 30 days bounds growth for one developer while rarely removing something still wanted; IDEA's 5 working days are shorter because its retention counts only days with changes, which this store does not model yet.
+Why these numbers: 1 MiB covers source files and excludes lock files, bundles and build output. A large file edited in Zed would cost a full compressed snapshot per keystroke, a large file changed outside Zed one snapshot per change. 30 days bounds growth for one developer while rarely removing something still wanted; IDEA's 5 working days are shorter because its retention counts only days with changes, which this store does not model yet.
 
-### D2 Quit drains revisions
+### D2 Quit
 
-The `on_app_quit` flush stays. After `Application::run` returns, `main` also waits up to 3 seconds for the shared writer to finish its foreground queue.
+The `on_app_quit` flush stays and is the only drain. On macOS AppKit ends the process inside `Application::run`, so nothing after it can wait. Foreground priority and coalescing keep what is pending at quit down to editor revisions. A durable record costs about 0.4 ms on the owner's machine, so the 200 ms budget covers several hundred pending revisions. A bulk edit followed by quitting within a few seconds can lose intermediate revisions; the saved final state is recorded at the next project open.
 
 ### D3 Failure isolation
 
 - A failure that belongs to one path (non-UTF-8 path, unreadable or non-regular file) is logged and does not affect labels. Only store-level failures do.
 - `labels()` and `moves_locked()` log and skip a corrupt entry instead of failing the whole listing.
+- A history bucket whose `source-path` is missing, unreadable or inconsistent is logged and skipped by listings and pruning.
 
 ### D4 Capture hooks use buffer events; `language` gets no Local History API
 
-Remove `Buffer::set_revision_observer` and `language::local_history_patch`. `BufferStore` records once in `add_buffer` and on `BufferEvent::{Edited, Saved, Reloaded, FileHandleChanged}` with the same filter as today (local, non-private file whose disk state is not deleted or historic). `project` calls `diffy` directly. Accepted change: two edits inside one update produce one revision instead of two.
+Remove `Buffer::set_revision_observer` and `language::local_history_patch`. `BufferStore` records once in `add_buffer` and on `BufferEvent::{Edited, Saved, Reloaded, FileHandleChanged}`, before the existing event match, because its `Reloaded` arm returns early when there is no downstream client. The filter is the one used today: a buffer without a base buffer, a local non-private file whose disk state is not deleted or historic. `project` calls `diffy` directly. Accepted change: two edits inside one update produce one revision instead of two; undo, redo and save still do.
 
 ### D5 Testability seams
 
 - `HistoryView` holds a `LocalHistory` root and an optional `HistoryWriter`. Nothing in the view resolves the default location.
 - `BufferStore` receives its history from the caller: production uses the shared writer, `Project::test` uses none, and `Project::test_with_local_history` injects a temporary root. No test can reach the user's real store.
+- `Project::test_with_local_history` builds the project on the real filesystem with a temporary worktree, because recovery reads and writes through `std::fs`.
 
 ### D6 Recovery
 
-- Deleted file: selecting a `(deleted)` revision previews the last recorded contents before it. "Restore deleted file" recreates the file and checkpoints its absence.
+- Deleted file: selecting a `(deleted)` revision previews the last recorded contents before it. "Restore deleted file" recreates the file. Restoring a file that is missing on disk checkpoints its absence, never empty content.
 - Folder recovery prepares each file independently. A path that cannot be prepared is kept and reported in the confirmation and the status. A store-level failure still aborts before anything is written.
-- Prompts: the title names the scope and the local time, a fragment restore says which change it restores, the safe answer comes first (it is the default for Enter), and the files that would go to the Trash are listed (up to 15 names).
+- Prompts: the title names the scope and the local time, the safe answer comes first (it is the default for Enter), and the files that would go to the Trash are listed (up to 15 names). A single-fragment restore asks nothing, like IDEA's chevron: it is one undoable transaction and the current contents are checkpointed first. Whole-file and point-in-time restores keep their prompt.
 - The point-in-time button is hidden for a single file, where it duplicates "Restore selected file".
+- Known cost: folder recovery opens a buffer for each file it restores.
 
 ### D7 Window usability
 
-- Revision times are local and short: "Today at 2:22 PM", "Yesterday at 9:10 AM", "2025-12-31 3:00AM" through `time_format::TimestampFormat::EnhancedAbsolute`.
-- Rows are one line, `time · file name · marker`, truncated with an ellipsis.
-- Keyboard: the revision list has focus when the window opens and moves with up and down; Enter in the search field runs the search; Enter in the name field puts the label; Esc closes the window. Keys are handled with the global `menu::` actions, so no keymap file changes.
+- Revision times are local and short, in the platform's own format: "Today at …", "Yesterday at …", then date and time, through `time_format::TimestampFormat::EnhancedAbsolute`.
+- Rows are one line, `time · path relative to the scope · marker`, truncated with an ellipsis.
+- Keyboard: the revision list has focus when the window opens; up, down, Home, End, PageUp and PageDown move the selection and load the preview; Enter in the search field runs the search; Enter in the name field puts the label; Esc closes the window. Keys use the global `menu::` actions, so no keymap file changes. A selection change is not blocked by a preview that is still loading; the stale result is discarded.
+- When the file is above the cap, the timeline says that new revisions are not recorded, whether or not older revisions exist.
 - Refresh keeps the retention text and selects the previously selected revision when it is still listed.
 - Status: "Restored `<file>` to `<time>`; previous contents saved as a revision" after a restore; folder recovery reloads the list on success; kept files are counted.
 - Empty states: "No history for this file yet" or "No revision contains `<query>`". Failures use the error color.
 - Retention: Apply asks "Keep `<n>` days? This deletes `<m>` revisions older than `<date>`"; the prompt for `0` says it turns Local History off for all projects.
 - Names: "Export snapshot to folder…" and "Restore to this point in time…".
 
+### D8 Repository rules
+
+`cargo fmt` is applied to the changed files, the clippy lint in the test code is fixed, the writer is initialised with `get_or_init` and replies to cancelled callers are logged with `.log_err()`. `crates/project/LOCAL_HISTORY.md` and the PR description describe the behaviour after this change, including the limits above, and no longer say that tests were never run.
+
 ## Testing
 
-Storage (`crates/project/src/local_history.rs`): files above the cap are not captured; revisions for one path are coalesced under backlog and never across a flush; parked observations do not delay a flush; default retention; a per-path failure does not break a label; a corrupt label or move entry is skipped; `count_before`.
+Storage (`crates/project/src/local_history.rs`): files above the cap are not captured from the editor or from disk; a revision is dropped only when a newer one for the same path is queued before the next flush, never across a flush; a content observation is parked and does not delay a flush; a deletion is not parked; a creation equal to the previous revision is written once; default retention; a per-path failure does not break a label; a corrupt label, a corrupt move entry and a bucket with a bad `source-path` are skipped; `count_before`.
 
-Capture hooks (`crates/project/src/buffer_store.rs` with `Project::test_with_local_history`): the initial state, an edit, a save and a reload of a local buffer are recorded, a renamed file under its new path; private and remote buffers are not; a worktree scan records the disk state; a file above the cap is not captured.
+Capture hooks (`crates/project/src/buffer_store.rs` with `Project::test_with_local_history`): the initial state, an edit, a save, a reload, an undo and a redo of a local buffer are recorded; a renamed file is recorded under its new path; private buffers are not; a worktree scan records the disk state and a deletion.
 
-Window (`crates/editor/src/local_history_view.rs`, real temporary directory): restore a file, restore a fragment, restore a deleted file, folder recovery with cancel, with "contents only", with a path that must be kept; time labels; prompt contents and button order; refresh keeps the selection and the retention text.
+Window (`crates/editor/src/local_history_view.rs`, real temporary directory): restore a file, a fragment and a deleted file; folder recovery with cancel, with "contents only" and with a path that must be kept; the missing file leaves no empty revision; the cap note; time labels (tests assert "Today" and "Yesterday", the platform formatter decides the rest); prompt contents and button order; refresh keeps the selection and the retention text; the selection moves while a preview is loading.
 
 Every change follows red, green, refactor.
 
@@ -99,18 +107,21 @@ On this machine add `-p gpui_platform --features gpui_platform/runtime_shaders` 
 - `cargo fmt --all -- --check`
 - `cargo test --locked -p gpui_platform -p project -p language -p editor --features gpui_platform/runtime_shaders --lib`
 - `./script/clippy -p gpui_platform -p project -p language -p editor -p project_panel --features gpui_platform/runtime_shaders`
-- One launch of the debug app with `--user-data-dir` pointing at a temporary directory: open the history window for a file, restore a revision, quit while revisions are pending.
+- One launch of the debug app with `--user-data-dir` pointing at a temporary directory: open the history window for a file, restore a revision, restore a deleted file, recover a folder, quit and reopen to find the revisions.
 - Fork CI: `.github/workflows/local_history_tests.yml` runs the new tests.
 
 ## Risks and trade-offs
 
 - Foreground priority means a history window opened during a first scan can miss disk observations that are still parked. Editor revisions are never affected, and the current file is always read live.
-- Dropping superseded revisions loses intermediate states only when the writer is already behind.
+- Dropping superseded revisions loses intermediate states only when the writer is already behind. At quit, more pending revisions than fit in 200 ms are lost (D2).
 - Event-based capture records one revision per update, not per `edit` call.
-- A file above 1 MiB has no history. The empty state says so.
+- A file above 1 MiB gets no new revisions. The window says so.
+- The 30-day default prunes an existing store on the first launch without asking. No store exists on the owner's machine yet.
+- Folder recovery opens one buffer per restored file, so language servers see one `didOpen` per file.
 
 ## Deferred, with the reason
 
-- Creation markers: a file that becomes visible after scan settings change is recorded as created, and a point-in-time recovery may then offer it for the Trash. The confirmation now lists those files and defaults to the safe answer; a reliable "created" signal needs worktree support.
+- Creation markers: a file that becomes visible after scan settings change is recorded as created, and a point-in-time recovery may then offer it for the Trash. The confirmation lists those files and defaults to the safe answer; a reliable "created" signal needs worktree support.
 - Checkpoints written through the writer queue: today they take the store lock directly, which can abort a restore with "File changed during checkpoint". Safe, rare.
+- Writing recovered files without opening a buffer for each.
 - Stamp of a disk observation is its enqueue time; revision kinds (typed, saved, external) are not stored; per-file "last N days with changes" retention; moving retention into settings.
