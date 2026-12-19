@@ -85,6 +85,8 @@ sum_tree.workspace = true
 task.workspace = true
 telemetry.workspace = true
 text.workspace = true
+time.workspace = true
+time_format.workspace = true
 theme.workspace = true
 theme_settings.workspace = true
 tree-sitter-c = { workspace = true, optional = true }
@@ -124,6 +126,7 @@ rand.workspace = true
 semver.workspace = true
 settings = { workspace = true, features = ["test-support"] }
 
+tempfile.workspace = true
 text = { workspace = true, features = ["test-support"] }
 theme = { workspace = true, features = ["test-support"] }
 tree-sitter-c.workspace = true

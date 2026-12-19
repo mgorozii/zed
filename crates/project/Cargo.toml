@@ -47,6 +47,7 @@ collections.workspace = true
 context_server.workspace = true
 credentials_provider.workspace = true
 dap.workspace = true
+diffy.workspace = true
 encoding_rs.workspace = true
 extension.workspace = true
 fancy-regex.workspace = true
@@ -110,7 +111,11 @@ worktree.workspace = true
 zed_credentials_provider.workspace = true
 zeroize.workspace = true
 zlog.workspace = true
+zstd.workspace = true
 ztracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
 
 [dev-dependencies]
 client = { workspace = true, features = ["test-support"] }

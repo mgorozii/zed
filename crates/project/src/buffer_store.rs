@@ -1,5 +1,6 @@
 use crate::{
     ProjectPath,
+    local_history::HistoryWriter,
     lsp_store::OpenLspBufferHandle,
     worktree_store::{WorktreeStore, WorktreeStoreEvent},
 };
@@ -77,6 +78,8 @@ struct RemoteBufferStore {
 }
 
 struct LocalBufferStore {
+    local_history: Option<HistoryWriter>,
+    _history_quit_subscription: Option<Subscription>,
     local_buffer_ids_by_entry_id: HashMap<ProjectEntryId, BufferId>,
     worktree_store: Entity<WorktreeStore>,
     _subscription: Subscription,
@@ -477,7 +480,42 @@ impl LocalBufferStore {
         cx: &mut Context<BufferStore>,
     ) {
         let snapshot = worktree_handle.read(cx).snapshot();
-        for (path, entry_id, _) in changes {
+        for (path, entry_id, change) in changes {
+            let history = this
+                .as_local_mut()
+                .and_then(|local| local.local_history.clone());
+            if let Some(history) = history {
+                let project_path = ProjectPath {
+                    worktree_id: snapshot.id(),
+                    path: path.clone(),
+                };
+                let open = this.get_by_path(&project_path).is_some();
+                let absolute = snapshot.absolutize(path);
+                if matches!(change, PathChange::Removed) {
+                    // Worktree entry IDs survive identifiable filesystem moves.
+                    if let Some(entry) = snapshot.entry_for_id(*entry_id)
+                        && entry.path != *path
+                        && !entry.is_private
+                        && !entry.is_external
+                        && !entry.is_ignored
+                    {
+                        history.record_move(absolute.clone(), snapshot.absolutize(&entry.path));
+                    }
+                    history.record_disk_deletion(absolute);
+                } else if snapshot.entry_for_path(path).is_some_and(|entry| {
+                    entry.is_file()
+                        && !entry.is_ignored
+                        && !entry.is_external
+                        && !entry.is_private
+                        && !entry.is_fifo
+                }) {
+                    if matches!(change, PathChange::Added) {
+                        history.record_disk_creation(absolute);
+                    } else if !open {
+                        history.record_disk(absolute);
+                    }
+                }
+            }
             Self::local_worktree_entry_changed(
                 this,
                 *entry_id,
@@ -843,9 +881,35 @@ impl BufferStore {
     }
 
     /// Creates a buffer store, optionally retaining its buffers.
+    /// A test app context never reaches the user's store. A test that needs
+    /// history injects a writer with `set_local_history`.
     pub fn local(worktree_store: Entity<WorktreeStore>, cx: &mut Context<Self>) -> Self {
+        let local_history = worktree_store
+            .read(cx)
+            .fs()
+            .filter(|fs| !fs.is_fake())
+            .filter(|_| !cx.is_test())
+            .and_then(|_| HistoryWriter::shared().log_err());
+        Self::local_with_history(worktree_store, local_history, cx)
+    }
+
+    fn local_with_history(
+        worktree_store: Entity<WorktreeStore>,
+        local_history: Option<HistoryWriter>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let history_quit_subscription = local_history.clone().map(|history| {
+            cx.on_app_quit(move |_, _| {
+                let history = history.clone();
+                async move {
+                    history.flush().await.log_err();
+                }
+            })
+        });
         Self {
             state: BufferStoreState::Local(LocalBufferStore {
+                local_history,
+                _history_quit_subscription: history_quit_subscription,
                 local_buffer_ids_by_entry_id: Default::default(),
                 worktree_store: worktree_store.clone(),
                 _subscription: cx.subscribe(&worktree_store, |this, _, event, cx| {
@@ -894,6 +958,61 @@ impl BufferStore {
             worktree_store,
             project_search: Default::default(),
         }
+    }
+
+    pub(crate) fn record_local_history_move(
+        &self,
+        from: std::path::PathBuf,
+        to: std::path::PathBuf,
+    ) {
+        if let BufferStoreState::Local(local) = &self.state
+            && let Some(history) = &local.local_history
+        {
+            history.record_move(from, to);
+        }
+    }
+
+    /// Test support: give a local store its own history writer.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_local_history(&mut self, history: Option<HistoryWriter>) {
+        if let BufferStoreState::Local(local) = &mut self.state {
+            local.local_history = history;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn local_history(&self) -> Option<&HistoryWriter> {
+        match &self.state {
+            BufferStoreState::Local(local) => local.local_history.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn record_local_history(
+        buffer: &Entity<Buffer>,
+        history: &HistoryWriter,
+        cx: &mut Context<Self>,
+    ) {
+        buffer.update(cx, |buffer, cx| {
+            // Preview branches are not real edits to the underlying file.
+            if buffer.base_buffer().is_some() {
+                return;
+            }
+            let Some(file) = buffer.file() else {
+                return;
+            };
+            let disk_state = file.disk_state();
+            // A new file that is still empty has nothing to recover.
+            if file.is_private()
+                || matches!(disk_state, DiskState::Deleted | DiskState::Historic { .. })
+                || (disk_state == DiskState::New && buffer.text_snapshot().is_empty())
+            {
+                return;
+            }
+            if let Some(file) = file.as_local() {
+                history.record(file.abs_path(cx), buffer.text_snapshot());
+            }
+        });
     }
 
     fn as_local_mut(&mut self) -> Option<&mut LocalBufferStore> {
@@ -1080,6 +1199,11 @@ impl BufferStore {
             self.path_to_buffer_id.insert(path, remote_id);
         }
 
+        if let BufferStoreState::Local(local) = &self.state
+            && let Some(history) = &local.local_history
+        {
+            Self::record_local_history(&buffer_entity, history, cx);
+        }
         cx.subscribe(&buffer_entity, Self::on_buffer_event).detach();
         cx.emit(BufferStoreEvent::BufferAdded(buffer_entity));
         Ok(())
@@ -1208,6 +1332,17 @@ impl BufferStore {
         event: &BufferEvent,
         cx: &mut Context<Self>,
     ) {
+        if matches!(
+            event,
+            BufferEvent::Edited { .. }
+                | BufferEvent::Saved
+                | BufferEvent::Reloaded
+                | BufferEvent::FileHandleChanged
+        ) && let BufferStoreState::Local(local) = &self.state
+            && let Some(history) = &local.local_history
+        {
+            Self::record_local_history(&buffer, history, cx);
+        }
         match event {
             BufferEvent::FileHandleChanged => {
                 self.buffer_changed_file(buffer, cx);
