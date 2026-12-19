@@ -14,9 +14,9 @@ use language::{Buffer, Capability};
 use project::{
     Project, ProjectPath,
     local_history::{
-        HistoryHunk, HistoryLabel, HistoryWriter, LocalHistory, Revision, TimelineEntry,
-        history_hunks, history_patch, read_live_file, restore_fragment, save_history_patch,
-        validate_recovery_target,
+        HistoryHunk, HistoryLabel, HistoryWriter, LocalHistory, MAX_RECORDED_FILE_BYTES, Revision,
+        TimelineEntry, history_hunks, history_patch, read_live_file, restore_fragment,
+        save_history_patch, validate_recovery_target,
     },
 };
 use std::{
@@ -153,6 +153,11 @@ struct HistoryView {
     status: String,
     /// A message that waits for the next load to finish before it is shown.
     notice: Option<String>,
+    status_error: bool,
+    /// The retention field shows the store's value only until the user edits it.
+    retention_loaded: bool,
+    /// The file is too large for automatic capture.
+    above_cap: bool,
     busy: bool,
 }
 
@@ -204,6 +209,23 @@ fn revision_label(revision: &Revision, relative: Option<&std::ffi::OsStr>) -> St
     match relative {
         Some(relative) => format!("{time} · {}{marker}", relative.to_string_lossy()),
         None => format!("{time}{marker}"),
+    }
+}
+
+fn now_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
+
+fn empty_state_text(file_scope: bool, query: &str) -> String {
+    if !query.is_empty() {
+        format!("No revision contains “{query}”")
+    } else if file_scope {
+        "No history for this file yet".to_owned()
+    } else {
+        "No history recorded yet".to_owned()
     }
 }
 
@@ -802,6 +824,9 @@ impl HistoryView {
             show_diff: false,
             status: String::new(),
             notice: None,
+            status_error: false,
+            retention_loaded: false,
+            above_cap: false,
             busy: false,
         };
         cx.subscribe_in(
@@ -1083,6 +1108,41 @@ impl HistoryView {
             .collect()
     }
 
+    fn set_status(&mut self, status: impl Into<String>) {
+        self.status = status.into();
+        self.status_error = false;
+    }
+
+    fn set_error(&mut self, status: impl Into<String>) {
+        self.status = status.into();
+        self.status_error = true;
+    }
+
+    /// Selects again what was selected before the list was reloaded, or the newest revision.
+    fn restore_selection(
+        &mut self,
+        timestamp: Option<u128>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let revision = timestamp.and_then(|timestamp| {
+            self.entries
+                .iter()
+                .position(|entry| entry.revision.timestamp_nanos == timestamp)
+        });
+        let label = timestamp.filter(|timestamp| {
+            self.labels
+                .iter()
+                .any(|label| label.timestamp_nanos == *timestamp)
+        });
+        match (revision, label) {
+            (Some(index), _) => self.select(index, window, cx),
+            (None, Some(timestamp)) => self.select_label(timestamp, window, cx),
+            (None, None) if !self.entries.is_empty() => self.select(0, window, cx),
+            (None, None) => {}
+        }
+    }
+
     fn selected_timestamp(&self) -> Option<u128> {
         self.selected_label.or_else(|| {
             self.selected
@@ -1097,13 +1157,13 @@ impl HistoryView {
         }
         let name = self.label_input.read(cx).text(cx);
         if name.trim().is_empty() {
-            self.status = "Enter a checkpoint name".into();
+            self.set_error("Enter a checkpoint name");
             cx.notify();
             return;
         }
         let scope = self.scope.clone();
         self.busy = true;
-        self.status = "Saving checkpoint…".into();
+        self.set_status("Saving checkpoint…");
         let writer = self.writer.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = put_history_label(writer, scope, name).await;
@@ -1115,7 +1175,7 @@ impl HistoryView {
                             .update(cx, |editor, cx| editor.set_text("", window, cx));
                         this.refresh(window, cx);
                     }
-                    Err(error) => this.status = format!("Could not save checkpoint: {error}"),
+                    Err(error) => this.set_error(format!("Could not save checkpoint: {error}")),
                 }
                 cx.notify();
             })
@@ -1138,27 +1198,31 @@ impl HistoryView {
         for editor in [&self.old_editor, &self.current_editor, &self.diff_editor] {
             Self::set_preview_text(editor, String::new(), window, cx);
         }
-        self.status =
-            "Checkpoint selected. Recover or export the recorded state at this timestamp.".into();
+        self.set_status(
+            "Checkpoint selected. Restore or export the recorded state at this point in time.",
+        );
         cx.notify();
     }
 
+    /// Reloads the list. What the user selected and typed is kept.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
         self.busy = true;
-        self.status = "Loading history…".into();
+        self.set_status("Loading history…");
         let scope = self.scope.clone();
         let scopes = self.scopes.clone();
         let file_scope = self.file_scope;
         let query = self.search_input.read(cx).text(cx);
+        let selected_timestamp = self.selected_timestamp();
         let history = self.history.clone();
         let writer = self.writer.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
                 flush_history(writer.clone()).await?;
                 let history = history.clone();
+                let query = query.clone();
                 cx.background_spawn(async move {
                     let mut entries = if file_scope {
                         history.file_timeline(&scope)?
@@ -1186,7 +1250,10 @@ impl HistoryView {
                             })
                         })
                         .collect();
-                    Ok::<_, std::io::Error>((entries, labels, history.retention_days()?))
+                    let above_cap = file_scope
+                        && std::fs::metadata(&scope)
+                            .is_ok_and(|metadata| metadata.len() > MAX_RECORDED_FILE_BYTES);
+                    Ok::<_, std::io::Error>((entries, labels, history.retention_days()?, above_cap))
                 })
                 .await
             }
@@ -1194,14 +1261,14 @@ impl HistoryView {
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
-                    Ok((entries, labels, retention)) => {
-                        this.retention_input.update(cx, |editor, cx| {
-                            editor.set_text(
-                                retention.map(|days| days.to_string()).unwrap_or_default(),
-                                window,
-                                cx,
-                            )
-                        });
+                    Ok((entries, labels, retention, above_cap)) => {
+                        this.above_cap = above_cap;
+                        if !this.retention_loaded {
+                            let text = retention.map(|days| days.to_string()).unwrap_or_default();
+                            this.retention_input
+                                .update(cx, |editor, cx| editor.set_text(text, window, cx));
+                            this.retention_loaded = true;
+                        }
                         this.entries = entries;
                         this.labels = labels;
                         this.rebuild_rows();
@@ -1209,14 +1276,23 @@ impl HistoryView {
                         this.selected_label = None;
                         this.compare_to = None;
                         this.preview = None;
-                        this.status = format!("{} recorded revisions", this.entries.len());
-                        if !this.entries.is_empty() {
-                            this.select(0, window, cx);
-                        } else if let Some(notice) = this.notice.take() {
-                            this.status = notice;
+                        // A preview of the previous list may still be loading.
+                        this.selection_load += 1;
+                        let recorded = this.entries.len();
+                        this.set_status(if this.entries.is_empty() {
+                            empty_state_text(this.file_scope, &query)
+                        } else {
+                            format!("{recorded} recorded revisions")
+                        });
+                        if this.entries.is_empty() {
+                            if let Some(notice) = this.notice.take() {
+                                this.set_status(notice);
+                            }
+                        } else {
+                            this.restore_selection(selected_timestamp, window, cx);
                         }
                     }
-                    Err(error) => this.status = format!("History could not be loaded: {error}"),
+                    Err(error) => this.set_error(format!("History could not be loaded: {error}")),
                 }
                 cx.notify();
             })
@@ -1241,7 +1317,7 @@ impl HistoryView {
         self.selection_load += 1;
         let load = self.selection_load;
         self.scroll_to_selection();
-        self.status = "Loading revision…".into();
+        self.set_status("Loading revision…");
         let source = if self.file_scope {
             self.scope.clone()
         } else {
@@ -1351,21 +1427,23 @@ impl HistoryView {
                             window,
                             cx,
                         );
-                        this.status = this.notice.take().unwrap_or_else(|| {
+                        let status = this.notice.take().unwrap_or_else(|| {
                             format!(
                                 "{} changes · {}",
                                 preview.hunks.len(),
                                 preview.entry.source.display()
                             )
                         });
+                        this.set_status(status);
                         this.preview = Some(preview);
                     }
-                    Err(error) => {
-                        this.status = format!(
+                    Err(error) => match this.notice.take() {
+                        Some(notice) => this.set_status(notice),
+                        None => this.set_error(format!(
                             "Text preview unavailable: {error}. \
-                             You can still export the point in time."
-                        );
-                    }
+                             You can still export the recorded state."
+                        )),
+                    },
                 }
                 cx.notify();
             })
@@ -1456,32 +1534,51 @@ impl HistoryView {
             match value.trim().parse::<u32>() {
                 Ok(days) => Some(days),
                 Err(_) => {
-                    self.status = "Enter a nonnegative number of days, or leave empty for unlimited retention".into();
+                    self.set_error("Enter a number of days, or leave empty to keep every revision");
                     cx.notify();
                     return;
                 }
             }
         };
-        let confirmation = window.prompt(
-            PromptLevel::Info,
-            "Change Local History retention for all local projects?",
-            Some(match days {
-                None => "All available revisions will be retained indefinitely.",
-                Some(0) => "Automatic capture will stop. Existing history and explicit recovery backups will be kept.",
-                Some(_) => "Expired revisions and labels will be permanently pruned. One older per-file anchor is retained to reconstruct the cutoff state.",
-            }),
-            &["Apply", "Cancel"], cx,
-        );
         self.busy = true;
+        self.set_status("Checking what the new retention would remove…");
         let history = self.history.clone();
         let writer = self.writer.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
-                if confirmation.await != Ok(0) {
-                    return Ok::<_, std::io::Error>(None);
+                let counted = history.clone();
+                let detail = cx
+                    .background_spawn(async move {
+                        Ok::<_, std::io::Error>(match days {
+                            None => "Every revision will be kept.".to_owned(),
+                            Some(0) => "Local History stops recording everywhere. \
+                                 Existing revisions are kept."
+                                .to_owned(),
+                            Some(days) => {
+                                let cutoff = now_nanos()
+                                    .saturating_sub(u128::from(days) * 86_400_000_000_000);
+                                let removed = counted.count_before(cutoff)?;
+                                format!(
+                                    "Keep {days} days? This deletes {} older than {}.",
+                                    count(removed, "revision", "revisions"),
+                                    time_label(cutoff)
+                                )
+                            }
+                        })
+                    })
+                    .await?;
+                let confirmation = cx
+                    .prompt(
+                        PromptLevel::Info,
+                        "Change Local History retention for all local projects?",
+                        Some(&detail),
+                        &["Apply", "Cancel"],
+                    )
+                    .await;
+                if confirmation != Ok(0) {
+                    return Ok(None);
                 }
-                flush_history(writer.clone()).await?;
-                let history = history.clone();
+                flush_history(writer).await?;
                 cx.background_spawn(async move {
                     history.set_retention_days(days)?;
                     history.prune_expired().map(Some)
@@ -1492,9 +1589,12 @@ impl HistoryView {
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
-                    Ok(Some(_)) => this.refresh(window, cx),
-                    Ok(None) => this.status = "Retention change canceled".into(),
-                    Err(error) => this.status = format!("Could not change retention: {error}"),
+                    Ok(Some(_)) => {
+                        this.retention_loaded = false;
+                        this.refresh(window, cx);
+                    }
+                    Ok(None) => this.set_status("Retention change canceled"),
+                    Err(error) => this.set_error(format!("Could not change retention: {error}")),
                 }
                 cx.notify();
             })
@@ -1554,11 +1654,11 @@ impl HistoryView {
             .await;
             this.update_in(cx, |this, _, cx| {
                 this.busy = false;
-                this.status = match result {
-                    Ok(Some(path)) => format!("Patch saved: {}", path.display()),
-                    Ok(None) => "Patch export canceled".into(),
-                    Err(error) => format!("Patch export failed: {error}"),
-                };
+                match result {
+                    Ok(Some(path)) => this.set_status(format!("Patch saved: {}", path.display())),
+                    Ok(None) => this.set_status("Patch export canceled"),
+                    Err(error) => this.set_error(format!("Patch export failed: {error}")),
+                }
                 cx.notify();
             })
             .ok();
@@ -1630,11 +1730,11 @@ impl HistoryView {
             .await;
             this.update_in(cx, |this, _, cx| {
                 this.busy = false;
-                this.status = match result {
-                    Ok(Some(path)) => format!("Patch saved: {}", path.display()),
-                    Ok(None) => "Patch export canceled".into(),
-                    Err(error) => format!("Patch export failed: {error}"),
-                };
+                match result {
+                    Ok(Some(path)) => this.set_status(format!("Patch saved: {}", path.display())),
+                    Ok(None) => this.set_status("Patch export canceled"),
+                    Err(error) => this.set_error(format!("Patch export failed: {error}")),
+                }
                 cx.notify();
             })
             .ok();
@@ -1660,7 +1760,7 @@ impl HistoryView {
             prompt: Some("Choose a parent folder for a recovered copy".into()),
         });
         self.busy = true;
-        self.status = "Choose export location…".into();
+        self.set_status("Choose export location…");
         let history = self.history.clone();
         let writer = self.writer.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -1690,11 +1790,11 @@ impl HistoryView {
                 this.busy = false;
                 match result {
                     Ok(Some(folder)) => {
-                        this.status = format!("Recovered copy: {}", folder.display());
+                        this.set_status(format!("Snapshot exported to {}", folder.display()));
                         cx.reveal_path(&folder);
                     }
-                    Ok(None) => this.status = "Export canceled".into(),
-                    Err(error) => this.status = format!("Export failed: {error}"),
+                    Ok(None) => this.set_status("Export canceled"),
+                    Err(error) => this.set_error(format!("Export failed: {error}")),
                 }
                 cx.notify();
             })
@@ -1719,7 +1819,7 @@ impl HistoryView {
         let file_scope = self.file_scope;
         let project = self.project.clone();
         self.busy = true;
-        self.status = "Preparing restore…".into();
+        self.set_status("Preparing restore…");
         let history = self.history.clone();
         let writer = self.writer.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -1812,8 +1912,8 @@ impl HistoryView {
                         this.notice = Some(recovery_status(&outcome));
                         this.refresh(window, cx);
                     }
-                    Ok(None) => this.status = "Restore canceled".into(),
-                    Err(error) => this.status = format!("Restore did not complete: {error}"),
+                    Ok(None) => this.set_status("Restore canceled"),
+                    Err(error) => this.set_error(format!("Restore did not complete: {error}")),
                 }
                 cx.notify();
             })
@@ -1870,7 +1970,7 @@ impl HistoryView {
             ) {
                 Ok(text) => text,
                 Err(error) => {
-                    self.status = format!("Invalid recovery fragment: {error}");
+                    self.set_error(format!("Invalid recovery fragment: {error}"));
                     cx.notify();
                     return;
                 }
@@ -1879,7 +1979,7 @@ impl HistoryView {
             preview.historical.clone()
         };
         let Some((worktree, path)) = self.project.read(cx).find_worktree(&source, cx) else {
-            self.status = "File is outside the current project".into();
+            self.set_error("File is outside the current project");
             cx.notify();
             return;
         };
@@ -1888,7 +1988,7 @@ impl HistoryView {
             .entry_for_path(&path)
             .is_some_and(|entry| entry.is_external || entry.is_private)
         {
-            self.status = "Recovery is disabled for external or private files".into();
+            self.set_error("Restore is disabled for external or private files");
             cx.notify();
             return;
         }
@@ -1909,7 +2009,7 @@ impl HistoryView {
             )
         });
         self.busy = true;
-        self.status = "Checkpointing current file before recovery…".into();
+        self.set_status("Saving the current file as a revision…");
         let history = self.history.clone();
         let writer = self.writer.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -2009,8 +2109,8 @@ impl HistoryView {
                         ));
                         this.refresh(window, cx);
                     }
-                    Ok(false) => this.status = "Restore canceled".into(),
-                    Err(error) => this.status = format!("Recovery did not complete: {error}"),
+                    Ok(false) => this.set_status("Restore canceled"),
+                    Err(error) => this.set_error(format!("Restore did not complete: {error}")),
                 }
                 cx.notify();
             })
@@ -2056,6 +2156,12 @@ impl Focusable for HistoryView {
 }
 
 impl HistoryView {
+    fn restores_deleted(&self) -> bool {
+        self.preview
+            .as_ref()
+            .is_some_and(|preview| preview.entry.revision.is_deleted())
+    }
+
     /// The selection can be written back as a whole file.
     fn can_restore(&self) -> bool {
         !self.busy
@@ -2084,6 +2190,11 @@ impl HistoryView {
         };
         let has_timestamp = self.selected_timestamp().is_some();
         let point_in_time = self.busy || !has_timestamp;
+        let restore = if self.restores_deleted() {
+            "Restore deleted file"
+        } else {
+            "Restore selected file"
+        };
         h_flex()
             .p_2()
             .gap_2()
@@ -2094,17 +2205,22 @@ impl HistoryView {
                     .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
             )
             .child(
-                Button::new("export", "Recover point in time to folder…")
+                Button::new("export", "Export snapshot to folder…")
                     .disabled(point_in_time)
                     .on_click(cx.listener(|this, _, window, cx| this.export(window, cx))),
             )
+            // For a single file it would do the same as restoring the selected revision.
+            .when(!self.file_scope, |this| {
+                this.child(
+                    Button::new("restore-scope", "Restore to this point in time…")
+                        .disabled(point_in_time)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.restore_scope(window, cx)),
+                        ),
+                )
+            })
             .child(
-                Button::new("restore-scope", "Recover point in time…")
-                    .disabled(point_in_time)
-                    .on_click(cx.listener(|this, _, window, cx| this.restore_scope(window, cx))),
-            )
-            .child(
-                Button::new("revert", "Restore selected file")
+                Button::new("revert", restore)
                     .disabled(!self.can_restore())
                     .on_click(cx.listener(|this, _, window, cx| this.restore(None, window, cx))),
             )
@@ -2178,6 +2294,11 @@ impl HistoryView {
             .border_r_1()
             .border_color(cx.theme().colors().border)
             .child(Label::new("Revision timeline"))
+            .when(self.above_cap, |this| {
+                this.child(Label::new(
+                    "This file is larger than 1 MiB, so new revisions are not recorded.",
+                ))
+            })
             .child(
                 uniform_list(
                     "history-timeline",
@@ -2321,10 +2442,17 @@ impl HistoryView {
     }
 
     fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let color = if self.status_error {
+            theme.status().error
+        } else {
+            theme.colors().text
+        };
         div()
             .p_2()
             .border_t_1()
-            .border_color(cx.theme().colors().border)
+            .border_color(theme.colors().border)
+            .text_color(color)
             .child(Label::new(self.status.clone()))
     }
 }
@@ -2434,7 +2562,7 @@ mod tests {
 
     use gpui::{TestAppContext, VisualTestContext};
     use project::{Project, local_history::HistoryWriter};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::Duration;
 
     struct Harness {
         _directory: tempfile::TempDir,
@@ -2443,13 +2571,6 @@ mod tests {
         project: Entity<Project>,
         path: PathBuf,
         second: PathBuf,
-    }
-
-    fn now_nanos() -> u128 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
     }
 
     /// Unit tests do not load the keymaps the app ships with.
@@ -2546,6 +2667,10 @@ mod tests {
         update: impl FnOnce(&mut HistoryView, &mut Window, &mut Context<HistoryView>) -> T,
     ) -> T {
         cx.update(|window, cx| view.update(cx, |view, cx| update(view, window, cx)))
+    }
+
+    fn retention_text(view: &Entity<HistoryView>, cx: &mut VisualTestContext) -> String {
+        cx.update(|_, cx| view.read(cx).retention_input.read(cx).text(cx))
     }
 
     fn read_view<T>(
@@ -2974,5 +3099,122 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.executor().run_until_parked();
         assert!(cx.has_pending_prompt());
+    }
+
+    #[test]
+    fn test_local_history_empty_state_text() {
+        assert_eq!(empty_state_text(true, ""), "No history for this file yet");
+        assert_eq!(empty_state_text(false, ""), "No history recorded yet");
+        assert_eq!(
+            empty_state_text(true, "fn main"),
+            "No revision contains “fn main”"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_local_history_reports_an_empty_history(cx: &mut TestAppContext) {
+        let harness = harness(cx).await;
+        let fresh = harness.path.parent().unwrap().join("fresh.rs");
+        let (view, cx) = open_view(&harness, fresh, true, cx);
+        settle(&view, cx).await;
+        read_view(&view, cx, |view| {
+            assert!(view.entries.is_empty());
+            assert_eq!(view.status, "No history for this file yet");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_local_history_reports_a_file_above_the_size_cap(cx: &mut TestAppContext) {
+        let harness = harness(cx).await;
+        let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        settle(&view, cx).await;
+        assert!(!read_view(&view, cx, |view| view.above_cap));
+        let large = harness.path.parent().unwrap().join("large.log");
+        std::fs::write(&large, vec![b'x'; MAX_RECORDED_FILE_BYTES as usize + 1]).unwrap();
+        let (view, cx) = open_view(&harness, large, true, cx);
+        settle(&view, cx).await;
+        assert!(read_view(&view, cx, |view| view.above_cap));
+    }
+
+    #[gpui::test]
+    async fn test_local_history_refresh_keeps_the_selection_and_the_retention_text(
+        cx: &mut TestAppContext,
+    ) {
+        let harness = harness(cx).await;
+        harness
+            .history
+            .record(&harness.path, b"two\n", now_nanos())
+            .unwrap();
+        let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        settle(&view, cx).await;
+        assert_eq!(retention_text(&view, cx), "30");
+        in_view(&view, cx, |view, window, cx| {
+            view.retention_input
+                .update(cx, |editor, cx| editor.set_text("77", window, cx));
+            view.select(1, window, cx);
+        });
+        settle(&view, cx).await;
+        in_view(&view, cx, |view, window, cx| view.refresh(window, cx));
+        settle(&view, cx).await;
+        assert_eq!(retention_text(&view, cx), "77");
+        read_view(&view, cx, |view| {
+            assert_eq!(view.selected, Some(1));
+            assert!(
+                view.status.ends_with(&harness.path.display().to_string()),
+                "{}",
+                view.status
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_local_history_retention_change_asks_before_it_deletes(cx: &mut TestAppContext) {
+        let harness = harness(cx).await;
+        let (view, cx) = open_view(&harness, harness.path.clone(), true, cx);
+        settle(&view, cx).await;
+        in_view(&view, cx, |view, window, cx| {
+            view.retention_input
+                .update(cx, |editor, cx| editor.set_text("7", window, cx));
+            view.configure_retention(window, cx);
+        });
+        settle_while(cx, |cx| !cx.has_pending_prompt()).await;
+        let (title, detail) = cx.pending_prompt().unwrap();
+        assert_eq!(
+            title,
+            "Change Local History retention for all local projects?"
+        );
+        assert!(
+            detail.starts_with("Keep 7 days? This deletes 0 revisions older than "),
+            "{detail}"
+        );
+        assert_eq!(harness.history.retention_days().unwrap(), Some(30));
+
+        cx.simulate_prompt_answer("Cancel");
+        settle(&view, cx).await;
+        assert_eq!(
+            read_view(&view, cx, |view| view.status.clone()),
+            "Retention change canceled"
+        );
+        assert_eq!(harness.history.retention_days().unwrap(), Some(30));
+
+        in_view(&view, cx, |view, window, cx| {
+            view.configure_retention(window, cx);
+        });
+        settle_while(cx, |cx| !cx.has_pending_prompt()).await;
+        cx.simulate_prompt_answer("Apply");
+        settle(&view, cx).await;
+        assert_eq!(harness.history.retention_days().unwrap(), Some(7));
+
+        in_view(&view, cx, |view, window, cx| {
+            view.retention_input
+                .update(cx, |editor, cx| editor.set_text("not a number", window, cx));
+            view.configure_retention(window, cx);
+        });
+        cx.executor().run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(
+            read_view(&view, cx, |view| view.status.clone()),
+            "Enter a number of days, or leave empty to keep every revision"
+        );
     }
 }
