@@ -717,6 +717,7 @@ impl EditorElement {
             register_action(editor, window, Editor::newline);
             register_action(editor, window, Editor::newline_above);
             register_action(editor, window, Editor::newline_below);
+            register_action(editor, window, Editor::complete_current_statement);
             register_action(editor, window, Editor::backspace);
             register_action(editor, window, Editor::delete);
             register_action(editor, window, Editor::tab);
