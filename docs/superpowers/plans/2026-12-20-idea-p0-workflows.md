@@ -35,24 +35,27 @@ cargo test --locked -p gpui_platform -p zed --features gpui_platform/runtime_sha
 - [x] **Step 2: Run them against the unchanged keymaps.** `cargo test … --bin zed jetbrains` fails with `shift shift … resolved ["command_palette::Toggle"]`, `cmd-shift-enter … resolved ["editor::NewlineAbove"]`, `ctrl-t … resolved ["editor::Transpose"]`.
 - [x] **Step 3: Bind them.** A row of the parity table showed that a binding on `Editor && mode == full` outranks `agent::SendImmediately`, `git::Amend` and `notebook::RunAll`, so Complete Current Statement has its own section that excludes those contexts.
 - [x] **Step 4: Run again.** `test_jetbrains_keymap_matches_intellij_idea` and `test_search_everywhere_tab_switches_category` pass.
-- [ ] **Step 5: Shift+Tab goes back.** `shift-tab` in Search Everywhere selects the previous category; the row of `test_search_everywhere_tab_switches_category` covers it.
+- [x] **Step 5: Shift+Tab goes back.** `shift-tab` in Search Everywhere selects the previous category; the row of `test_search_everywhere_tab_switches_category` covers it.
 
 ### Task 2: Search Everywhere
 
-**Files:** `crates/command_palette/src/search_everywhere.rs`, `crates/command_palette/src/command_palette.rs` (module declaration and registration are in place)
+**Files:** `crates/command_palette/src/search_everywhere.rs`, `crates/command_palette/src/command_palette.rs` (module declaration and registration are in place), `crates/command_palette/Cargo.toml` (`editor` and `project` as dependencies, `futures`, `lsp` and `serde_json` as development dependencies)
 
-- [ ] **Step 1: Tests.** Replace the test module, which never compiled (its request handler named the buffer URI as the parameters), by a module built on `EditorLspTestContext::new_rust` and a keymap bound for the test (`shift shift`, `tab`, `shift-tab`, `enter`, `escape`):
+- [x] **Step 1: Tests.** Replace the test module, which never compiled (its request handler named the buffer URI as the parameters), by a module on the fake file system of the project and a fake language server, as the project symbols picker tests do, with a keymap bound for the test (`shift shift`, `tab`, `shift-tab`, `down`, `enter`, `escape`):
+  - `test_search_everywhere_opens_with_double_shift`
   - `test_search_everywhere_lists_recent_files_for_an_empty_query`
-  - `test_search_everywhere_matches_each_source` — files by a query with spaces (`statement completion` finds `statement_completion.rs`), symbols from the fake server, actions by name
-  - `test_search_everywhere_switches_category_with_tab_and_buttons` — Tab, Shift+Tab and the four buttons change the category; the query text does not change
-  - `test_search_everywhere_confirm_does_not_wait_for_symbols` — the symbol request is held, Enter confirms the row on screen
-  - `test_search_everywhere_keeps_selection_across_late_results`
-  - `test_search_everywhere_drops_stale_results`
-  - `test_search_everywhere_confirms_each_target` — an action, a file and a symbol
-- [ ] **Step 2: Run them.** They fail: the actions and the fields they use do not exist.
-- [ ] **Step 3: Implement** as the spec says: `NextSearchEverywhereCategory` and `PreviousSearchEverywhereCategory`, `Category` as state, `fuzzy_nucleo`, actions and files merged together, symbols merged later behind the generation guard, selection kept by target, category buttons in `searchbar_trailer`, `no_matches_text` per category.
-- [ ] **Step 4: Run them.** All pass.
-- [ ] **Step 5: Commit.**
+  - `test_search_everywhere_matches_a_query_with_spaces` — `statement completion` finds `statement_completion.rs`
+  - `test_search_everywhere_finds_actions_and_symbols` — an action by its humanized and by its keymap-style name, a symbol from the fake server
+  - `test_search_everywhere_switches_category_with_tab_and_shift_tab` — the category goes round, the query text does not change
+  - `test_search_everywhere_switches_category_with_buttons` — the four buttons in the search bar, also while the query is empty
+  - `test_search_everywhere_confirm_does_not_wait_for_symbols` — the symbol request is held, Enter confirms the row on screen, the late symbol does not navigate
+  - `test_search_everywhere_keeps_selection_across_late_results` — the row selected by default and the row the user moved to
+  - `test_search_everywhere_ignores_stale_results`
+  - `test_search_everywhere_confirms_each_target` — a file, a symbol and an action
+- [x] **Step 2: Run them.** They fail: the actions and the fields they use do not exist. The first run with the new actions fails three tests: the category order of `shift-tab` was off by one, the language server was not ready for the first request, and the selection test passed even with the selection reset, because its chosen row was the first one.
+- [x] **Step 3: Implement** as the spec says: `NextSearchEverywhereCategory` and `PreviousSearchEverywhereCategory`, `Category` as state, `fuzzy_nucleo`, actions and files merged together, symbols merged later behind the generation guard, selection kept by target, category buttons in `searchbar_trailer`, `no_matches_text` per category. The old list stays on screen until the new one arrives, so that no "No matches" flashes while the user types.
+- [x] **Step 4: Run them.** All ten pass. With the generation guard or the kept selection removed, `test_search_everywhere_ignores_stale_results` and `test_search_everywhere_keeps_selection_across_late_results` fail.
+- [x] **Step 5: Commit.**
 
 ### Task 3: Complete Current Statement
 

@@ -47,4 +47,11 @@
       "ctrl-shift-enter": "text_finder::ToggleFoldAll",
     },
   },
+  {
+    "context": "SearchEverywhere > Picker > Editor",
+    "bindings": {
+      "tab": "command_palette::NextSearchEverywhereCategory",
+      "shift-tab": "command_palette::PreviousSearchEverywhereCategory",
+    },
+  },
 ]

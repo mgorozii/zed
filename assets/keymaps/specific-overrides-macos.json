@@ -51,4 +51,11 @@
       "cmd-l": "pane::SplitRight",
     },
   },
+  {
+    "context": "SearchEverywhere > Picker > Editor",
+    "bindings": {
+      "tab": "command_palette::NextSearchEverywhereCategory",
+      "shift-tab": "command_palette::PreviousSearchEverywhereCategory",
+    },
+  },
 ]
