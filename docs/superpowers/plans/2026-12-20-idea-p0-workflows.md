@@ -59,23 +59,26 @@ cargo test --locked -p gpui_platform -p zed --features gpui_platform/runtime_sha
 
 ### Task 3: Complete Current Statement
 
-**Files:** `crates/editor/src/statement_completion.rs`, `crates/editor/src/editor.rs`, `crates/editor/src/element.rs`, `crates/editor/src/actions.rs`
+**Files:** create `crates/editor/src/statement_completion.rs`; modify `crates/editor/src/editor.rs` (`mod statement_completion;`), `crates/editor/src/actions.rs`, `crates/editor/src/element.rs`, `crates/language/src/language.rs` (`InputEdit` re-export), `docs/superpowers/specs/2026-12-20-idea-p0-workflows-design.md`.
 
-- [ ] **Step 1: Tests** for what the first version left out: a macro invocation (`println!`), a statement that starts on an earlier line and ends on the caret's line (with and without the missing semicolon, with the caret on the closing line), a trailing line comment, a file over 64 KiB, and the kinds that statements have in C# and Java.
-- [ ] **Step 2: Run them.** They fail.
-- [ ] **Step 3: Implement:** find the comment with the tree, take the statement that ends at the end of the line, parse each candidate incrementally from the previous tree, limit 1 MiB, indent from the statement's first line, check the buffer size before copying its text.
-- [ ] **Step 4: Run them.** All pass, with the existing Rust, TypeScript and undo tests.
-- [ ] **Step 5: Commit.**
+- [x] **Step 1: Read IDEA's processor.** `SmartEnterProcessorWithFixers` and the Rust plug-in's `RsSmartEnterProcessor` (fetched from the public repositories) work in two ways: a statement that had to be fixed keeps the caret at its end (`f(` → `f();/*caret*/`), and a statement that needed nothing runs Start New Line. The first version inserted a newline after the punctuation; the design is corrected.
+- [x] **Step 2: Probe tree-sitter on broken lines.** The tree of an incomplete statement is error recovery, not structure: `let x = foo(1` loses its call, a block that is still open turns the whole function into one error node, a comment is swallowed. A plan that needs `MISSING` nodes, the whole file to parse, or the comment from the tree cannot work, and Zed does not close braces, so the block is open most of the time.
+- [x] **Step 3: Tests** for Rust, TypeScript and C: the punctuation and where it goes (in front of a comment and of a semicolon, after a statement of several lines, in a block that is still open), the lines that start a new line, the block result kept, the lines that change nothing, the limits, and the action through the editor.
+- [x] **Step 4: Run them.** Eight of the nine fail against the first rewrite: the empty candidate was dropped from the list, a `}` closed the block of a C line to get a statement, the comment of a line was found at the wrong offset, the block result was reported for a statement in the middle of a block, and a macro call inside a `let` was taken for the statement.
+- [x] **Step 5: Implement** as the spec says: the outermost statement ending on the line, complete when it and everything up to the statement around it parse, a new line when it is complete, candidates checked by parsing the statement and what follows it, the caret after the punctuation, the report of a block tail.
+- [x] **Step 6: Run them.** All pass, with the 1307 tests of the editor crate. Ten mutations of the decisions each fail at least one test: the error after the statement, the more indented line, the statement owning the line, the block result, the ancestors of a complete node, the comment, the outermost statement, the JavaScript semicolon, the new line on unrepaired lines, the closers asked first.
+- [x] **Step 7: Measure.** In a release build the worst case of 17 parses takes 14 ms in 64 KiB, 50 ms in one function of 256 KiB and 270 ms in one function of 1 MiB. The limit of 1 MiB stays.
+- [x] **Step 8: Commit.**
 
 ### Task 4: Refactor This
 
-**Files:** `crates/editor/src/code_actions.rs`, `crates/editor/src/code_actions.rs` (tests)
+**Files:** modify `crates/editor/src/code_actions.rs`, `crates/editor/src/code_context_menus.rs`, `crates/editor/src/actions.rs`, `crates/editor/src/element.rs`.
 
-- [ ] **Step 1: Fix the test** of the first version (same request-handler mistake) and add `test_refactor_this_toggles_and_ignores_a_stale_response`, `test_refactor_this_reports_when_nothing_is_offered`.
-- [ ] **Step 2: Run them.** The toast test fails.
-- [ ] **Step 3: Implement:** `hide_context_menu` instead of taking the menu, and the toast when a current response offers nothing.
-- [ ] **Step 4: Run them.** All pass.
-- [ ] **Step 5: Commit.**
+- [x] **Step 1: Fix the test** of the first version (same request-handler mistake) and add `test_refactor_this_toggles_and_ignores_a_stale_response`, `test_refactor_this_reports_when_nothing_is_offered`, with a server whose first answer waits.
+- [x] **Step 2: Run them.** The toast test fails.
+- [x] **Step 3: Implement:** `hide_context_menu` instead of taking the menu, the toast when a current answer offers nothing. The project already leaves out the actions of other kinds (lsp_command.rs), so the second kind check is dropped and only a command and a disabled action are left out here.
+- [x] **Step 4: Run them.** All pass. A stale answer ignored after the selection moved and after the buffer changed, the toggle, and a disabled refactoring left out each fail a test when the decision is removed.
+- [x] **Step 5: Commit.**
 
 ### Task 5: Record, review, merge
 

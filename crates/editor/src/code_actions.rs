@@ -1,6 +1,116 @@
 use super::*;
 
+/// The project leaves out the actions of other kinds; a command or a disabled one can remain.
+fn is_offered(action: &LspAction) -> bool {
+    matches!(action, LspAction::Action(action) if action.disabled.is_none())
+}
+
 impl Editor {
+    /// Lists the refactorings of the selection. IDEA opens its popup even when it has nothing
+    /// to offer, so an answer without refactorings is reported instead of leaving the key silent.
+    pub fn refactor_this(&mut self, _: &RefactorThis, window: &mut Window, cx: &mut Context<Self>) {
+        // Cancels the request of a previous press, which must not open a menu after this one.
+        self.runnables_for_selection_toggle = Task::ready(());
+        if self.read_only(cx) || !matches!(self.mode, EditorMode::Full { .. }) {
+            return;
+        }
+        let was_refactor = matches!(
+            self.hide_context_menu(window, cx),
+            Some(CodeContextMenu::CodeActions(menu))
+                if menu.deployed_from == Some(CodeActionSource::Refactor)
+        );
+        if was_refactor {
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let selection = *self.selections.newest_anchor();
+        if selection.head().diff_base_anchor().is_some() {
+            return;
+        }
+        let display_snapshot = self.display_snapshot(cx);
+        let adjusted = self.selections.newest_adjusted(&display_snapshot);
+        let multibuffer = self.buffer.read(cx);
+        let Some((buffer, start)) = multibuffer.text_anchor_for_position(adjusted.start, cx) else {
+            return;
+        };
+        let Some((end_buffer, end)) = multibuffer.text_anchor_for_position(adjusted.end, cx) else {
+            return;
+        };
+        if buffer != end_buffer {
+            return;
+        }
+        let version = buffer.read(cx).version();
+        self.discard_edit_prediction(EditPredictionDiscardReason::Ignored, cx);
+        crate::hover_popover::hide_hover(self, cx);
+        let request = project.update(cx, |project, cx| {
+            project.code_actions(
+                &buffer,
+                start..end,
+                Some(vec![CodeActionKind::REFACTOR]),
+                cx,
+            )
+        });
+        let provider: Rc<dyn CodeActionProvider> = Rc::new(project);
+        self.runnables_for_selection_toggle = cx.spawn_in(window, async move |editor, cx| {
+            let Some(actions) = request.await.log_err().flatten() else {
+                return;
+            };
+            let actions = actions
+                .into_iter()
+                .filter(|action| is_offered(&action.lsp_action))
+                .map(|action| AvailableCodeAction {
+                    action,
+                    provider: provider.clone(),
+                })
+                .collect::<Vec<_>>();
+            editor
+                .update_in(cx, |editor, window, cx| {
+                    // A slow answer must not open a menu or report at a different selection,
+                    // after an edit, or after focus has moved away.
+                    if *editor.selections.newest_anchor() != selection
+                        || buffer.read(cx).version() != version
+                        || !editor.focus_handle.is_focused(window)
+                        || editor.context_menu.borrow().is_some()
+                    {
+                        return;
+                    }
+                    let Some(workspace) = editor.workspace() else {
+                        return;
+                    };
+                    if actions.is_empty() {
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.show_toast(
+                                Toast::new(
+                                    NotificationId::unique::<RefactorThis>(),
+                                    "No refactorings available",
+                                ),
+                                cx,
+                            );
+                        });
+                        return;
+                    }
+                    let actions = CodeActionContents::new(
+                        None,
+                        Some(Rc::from(actions)),
+                        Vec::new(),
+                        Default::default(),
+                    );
+                    *editor.context_menu.borrow_mut() =
+                        Some(CodeContextMenu::CodeActions(CodeActionsMenu {
+                            buffer,
+                            actions,
+                            selected_item: 0,
+                            scroll_handle: UniformListScrollHandle::default(),
+                            deployed_from: Some(CodeActionSource::Refactor),
+                        }));
+                    cx.notify();
+                })
+                .log_err();
+        });
+    }
+
     /// Toggles an action selection menu for the latest selection.
     /// May show LSP code actions, code lens' command, runnables and potentially more entities applicable as actions.
     /// Previous menu toggled with this method will be closed.
@@ -571,5 +681,267 @@ impl CodeActionProvider for Entity<Project> {
         self.update(cx, |project, cx| {
             project.apply_code_action(buffer_handle, action, push_to_history, cx)
         })
+    }
+}
+
+#[cfg(test)]
+mod refactor_tests {
+    use super::*;
+    use crate::{editor_tests::init_test, test::editor_lsp_test_context::EditorLspTestContext};
+    use futures::channel::oneshot;
+    use gpui::TestAppContext;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn extract_variable(uri: lsp::Uri) -> lsp::CodeActionOrCommand {
+        lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction {
+            title: "Extract variable".into(),
+            kind: Some(CodeActionKind::REFACTOR_EXTRACT),
+            edit: Some(lsp::WorkspaceEdit::new(
+                [(
+                    uri,
+                    vec![lsp::TextEdit::new(
+                        lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 3)),
+                        "bar".into(),
+                    )],
+                )]
+                .into_iter()
+                .collect(),
+            )),
+            ..Default::default()
+        })
+    }
+
+    fn quick_fix(uri: lsp::Uri) -> lsp::CodeActionOrCommand {
+        lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction {
+            title: "Quick fix".into(),
+            kind: Some(CodeActionKind::QUICKFIX),
+            edit: Some(lsp::WorkspaceEdit::new(
+                [(
+                    uri,
+                    vec![lsp::TextEdit::new(
+                        lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 3)),
+                        "baz".into(),
+                    )],
+                )]
+                .into_iter()
+                .collect(),
+            )),
+            ..Default::default()
+        })
+    }
+
+    fn refactor_menu_is_open(cx: &mut EditorLspTestContext) -> bool {
+        cx.update_editor(|editor, _, _| {
+            matches!(
+                editor.context_menu.borrow().as_ref(),
+                Some(CodeContextMenu::CodeActions(menu))
+                    if menu.deployed_from == Some(CodeActionSource::Refactor)
+            )
+        })
+    }
+
+    fn report_is_shown(cx: &mut EditorLspTestContext) -> bool {
+        cx.update_editor(|editor, _, cx| {
+            editor.workspace().is_some_and(|workspace| {
+                workspace
+                    .read(cx)
+                    .has_notification(&NotificationId::unique::<RefactorThis>())
+            })
+        })
+    }
+
+    fn rename(uri: lsp::Uri) -> lsp::CodeActionOrCommand {
+        lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction {
+            title: "Rename".into(),
+            kind: Some(CodeActionKind::REFACTOR_REWRITE),
+            edit: Some(lsp::WorkspaceEdit::new(
+                [(
+                    uri,
+                    vec![lsp::TextEdit::new(
+                        lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 3)),
+                        "baz".into(),
+                    )],
+                )]
+                .into_iter()
+                .collect(),
+            )),
+            ..Default::default()
+        })
+    }
+
+    /// A server whose first answer waits until `release` is sent, so that it arrives late.
+    fn slow_server(
+        cx: &mut EditorLspTestContext,
+        late: fn(lsp::Uri) -> Vec<lsp::CodeActionOrCommand>,
+    ) -> oneshot::Sender<()> {
+        let (release, released) = oneshot::channel();
+        let mut released = Some(released);
+        cx.set_request_handler::<lsp::request::CodeActionRequest, _, _>(move |uri, _, _| {
+            let released = released.take();
+            async move {
+                if let Some(released) = released {
+                    released.await.ok();
+                }
+                Ok(Some(late(uri)))
+            }
+        });
+        release
+    }
+
+    #[test]
+    fn test_refactor_this_offers_only_enabled_actions() {
+        let enabled = LspAction::Action(Box::new(lsp::CodeAction {
+            kind: Some(CodeActionKind::REFACTOR_EXTRACT),
+            ..Default::default()
+        }));
+        assert!(is_offered(&enabled));
+        let disabled = LspAction::Action(Box::new(lsp::CodeAction {
+            kind: Some(CodeActionKind::REFACTOR),
+            disabled: Some(lsp::CodeActionDisabled {
+                reason: "not here".into(),
+            }),
+            ..Default::default()
+        }));
+        assert!(!is_offered(&disabled));
+        assert!(!is_offered(&LspAction::Command(lsp::Command::default())));
+    }
+
+    #[gpui::test]
+    async fn test_refactor_this_requests_only_refactors_and_applies_edit(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        let mut cx = EditorLspTestContext::new_rust(
+            lsp::ServerCapabilities {
+                code_action_provider: Some(lsp::CodeActionProviderCapability::Simple(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        let requested_refactors = Arc::new(AtomicBool::new(false));
+        let flag = requested_refactors.clone();
+        let _requests = cx.set_request_handler::<lsp::request::CodeActionRequest, _, _>(
+            move |uri, params, _| {
+                let flag = flag.clone();
+                async move {
+                    if params
+                        .context
+                        .only
+                        .as_ref()
+                        .is_some_and(|kinds| kinds.as_slice() == [CodeActionKind::REFACTOR])
+                    {
+                        flag.store(true, Ordering::SeqCst);
+                        assert_eq!(
+                            params.range,
+                            lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 3))
+                        );
+                    }
+                    // The project keeps a disabled refactoring: the menu must not.
+                    let disabled = extract_variable(uri.clone());
+                    let lsp::CodeActionOrCommand::CodeAction(mut disabled) = disabled else {
+                        unreachable!()
+                    };
+                    disabled.disabled = Some(lsp::CodeActionDisabled {
+                        reason: "not here".into(),
+                    });
+                    Ok(Some(vec![
+                        quick_fix(uri.clone()),
+                        lsp::CodeActionOrCommand::CodeAction(disabled),
+                        extract_variable(uri),
+                    ]))
+                }
+            },
+        );
+        cx.set_state("«fooˇ»");
+        cx.dispatch_action(RefactorThis);
+        cx.run_until_parked();
+        assert!(requested_refactors.load(Ordering::SeqCst));
+        cx.update_editor(|editor, _, _| {
+            let menu = editor.context_menu.borrow();
+            let Some(CodeContextMenu::CodeActions(menu)) = menu.as_ref() else {
+                panic!("expected refactor menu");
+            };
+            assert_eq!(menu.actions.get(0).unwrap().label(), "Extract variable");
+            assert!(menu.actions.get(1).is_none());
+            assert!(menu.actions.tasks().is_none());
+        });
+        cx.dispatch_action(ConfirmCodeAction { item_ix: Some(0) });
+        cx.run_until_parked();
+        assert_eq!(cx.buffer_text(), "bar");
+    }
+
+    #[gpui::test]
+    async fn test_refactor_this_toggles_and_ignores_a_stale_response(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        let mut cx = EditorLspTestContext::new_rust(
+            lsp::ServerCapabilities {
+                code_action_provider: Some(lsp::CodeActionProviderCapability::Simple(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        let release = slow_server(&mut cx, |uri| {
+            vec![extract_variable(uri.clone()), rename(uri)]
+        });
+
+        cx.set_state("«fooˇ»");
+        cx.dispatch_action(RefactorThis);
+        cx.run_until_parked();
+        assert!(!refactor_menu_is_open(&mut cx));
+
+        // The selection has moved by the time the answer arrives.
+        cx.set_selections_state("«foˇ»o");
+        release.send(()).ok();
+        cx.run_until_parked();
+        assert!(!refactor_menu_is_open(&mut cx));
+        assert!(!report_is_shown(&mut cx));
+
+        // A second press closes the menu.
+        cx.dispatch_action(RefactorThis);
+        cx.run_until_parked();
+        assert!(refactor_menu_is_open(&mut cx));
+        cx.update_editor(|editor, _, _| {
+            let menu = editor.context_menu.borrow();
+            let Some(CodeContextMenu::CodeActions(menu)) = menu.as_ref() else {
+                panic!("expected refactor menu");
+            };
+            assert_eq!(menu.actions.get(0).unwrap().label(), "Extract variable");
+            assert_eq!(menu.actions.get(1).unwrap().label(), "Rename");
+            assert!(menu.actions.tasks().is_none());
+        });
+        cx.dispatch_action(RefactorThis);
+        cx.run_until_parked();
+        assert!(!refactor_menu_is_open(&mut cx));
+    }
+
+    #[gpui::test]
+    async fn test_refactor_this_reports_when_nothing_is_offered(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        let mut cx = EditorLspTestContext::new_rust(
+            lsp::ServerCapabilities {
+                code_action_provider: Some(lsp::CodeActionProviderCapability::Simple(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        // Servers can return other kinds despite the requested filter.
+        let release = slow_server(&mut cx, |uri| vec![quick_fix(uri)]);
+
+        cx.set_state("«fooˇ»");
+        cx.dispatch_action(RefactorThis);
+        cx.run_until_parked();
+        assert!(!report_is_shown(&mut cx));
+
+        // The buffer has changed by the time the answer arrives.
+        cx.update_buffer(|buffer, cx| buffer.edit([(0..0, "x")], None, cx));
+        release.send(()).ok();
+        cx.run_until_parked();
+        assert!(!report_is_shown(&mut cx));
+
+        cx.dispatch_action(RefactorThis);
+        cx.run_until_parked();
+        assert!(report_is_shown(&mut cx));
+        assert!(!refactor_menu_is_open(&mut cx));
     }
 }
