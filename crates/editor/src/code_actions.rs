@@ -1,8 +1,16 @@
 use super::*;
 
-/// The project leaves out the actions of other kinds; a command or a disabled one can remain.
-fn is_offered(action: &LspAction) -> bool {
-    matches!(action, LspAction::Action(action) if action.disabled.is_none())
+/// The project leaves out the actions of other kinds, but not an action without a kind, a
+/// command or a disabled one.
+fn is_refactoring(action: &LspAction) -> bool {
+    let LspAction::Action(action) = action else {
+        return false;
+    };
+    action.disabled.is_none()
+        && action.kind.as_ref().is_some_and(|kind| {
+            let kind = kind.as_str();
+            kind == "refactor" || kind.starts_with("refactor.")
+        })
 }
 
 impl Editor {
@@ -59,7 +67,7 @@ impl Editor {
             };
             let actions = actions
                 .into_iter()
-                .filter(|action| is_offered(&action.lsp_action))
+                .filter(|action| is_refactoring(&action.lsp_action))
                 .map(|action| AvailableCodeAction {
                     action,
                     provider: provider.clone(),
@@ -85,7 +93,8 @@ impl Editor {
                                 Toast::new(
                                     NotificationId::unique::<RefactorThis>(),
                                     "No refactorings available",
-                                ),
+                                )
+                                .autohide(),
                                 cx,
                             );
                         });
@@ -691,6 +700,7 @@ mod refactor_tests {
     use futures::channel::oneshot;
     use gpui::TestAppContext;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     fn extract_variable(uri: lsp::Uri) -> lsp::CodeActionOrCommand {
         lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction {
@@ -789,21 +799,37 @@ mod refactor_tests {
     }
 
     #[test]
-    fn test_refactor_this_offers_only_enabled_actions() {
-        let enabled = LspAction::Action(Box::new(lsp::CodeAction {
-            kind: Some(CodeActionKind::REFACTOR_EXTRACT),
-            ..Default::default()
-        }));
-        assert!(is_offered(&enabled));
-        let disabled = LspAction::Action(Box::new(lsp::CodeAction {
-            kind: Some(CodeActionKind::REFACTOR),
-            disabled: Some(lsp::CodeActionDisabled {
-                reason: "not here".into(),
-            }),
-            ..Default::default()
-        }));
-        assert!(!is_offered(&disabled));
-        assert!(!is_offered(&LspAction::Command(lsp::Command::default())));
+    fn test_refactor_this_kind_filter() {
+        let action = |kind: Option<&'static str>| {
+            LspAction::Action(Box::new(lsp::CodeAction {
+                kind: kind.map(CodeActionKind::new),
+                ..Default::default()
+            }))
+        };
+        for kind in [
+            "refactor",
+            "refactor.extract",
+            "refactor.inline",
+            "refactor.rewrite.foo",
+        ] {
+            assert!(is_refactoring(&action(Some(kind))), "{kind}");
+        }
+        for kind in ["quickfix", "source.organizeImports", "refactoring", ""] {
+            assert!(!is_refactoring(&action(Some(kind))), "{kind}");
+        }
+        assert!(!is_refactoring(&action(None)));
+        assert!(!is_refactoring(
+            &LspAction::Command(lsp::Command::default())
+        ));
+        assert!(!is_refactoring(&LspAction::Action(Box::new(
+            lsp::CodeAction {
+                kind: Some(CodeActionKind::REFACTOR),
+                disabled: Some(lsp::CodeActionDisabled {
+                    reason: "not here".into(),
+                }),
+                ..Default::default()
+            }
+        ))));
     }
 
     #[gpui::test]
@@ -835,7 +861,8 @@ mod refactor_tests {
                             lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 3))
                         );
                     }
-                    // The project keeps a disabled refactoring: the menu must not.
+                    // The project keeps a disabled refactoring and an action without a
+                    // kind: the menu must not.
                     let disabled = extract_variable(uri.clone());
                     let lsp::CodeActionOrCommand::CodeAction(mut disabled) = disabled else {
                         unreachable!()
@@ -843,9 +870,16 @@ mod refactor_tests {
                     disabled.disabled = Some(lsp::CodeActionDisabled {
                         reason: "not here".into(),
                     });
+                    let unclassified = rename(uri.clone());
+                    let lsp::CodeActionOrCommand::CodeAction(mut unclassified) = unclassified
+                    else {
+                        unreachable!()
+                    };
+                    unclassified.kind = None;
                     Ok(Some(vec![
                         quick_fix(uri.clone()),
                         lsp::CodeActionOrCommand::CodeAction(disabled),
+                        lsp::CodeActionOrCommand::CodeAction(unclassified),
                         extract_variable(uri),
                     ]))
                 }
@@ -943,5 +977,10 @@ mod refactor_tests {
         cx.run_until_parked();
         assert!(report_is_shown(&mut cx));
         assert!(!refactor_menu_is_open(&mut cx));
+
+        // The report goes away by itself.
+        cx.cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert!(!report_is_shown(&mut cx));
     }
 }

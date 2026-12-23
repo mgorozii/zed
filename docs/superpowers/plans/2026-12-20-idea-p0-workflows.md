@@ -50,11 +50,13 @@ cargo test --locked -p gpui_platform -p zed --features gpui_platform/runtime_sha
   - `test_search_everywhere_switches_category_with_buttons` — the four buttons in the search bar, also while the query is empty
   - `test_search_everywhere_confirm_does_not_wait_for_symbols` — the symbol request is held, Enter confirms the row on screen, the late symbol does not navigate
   - `test_search_everywhere_keeps_selection_across_late_results` — the row selected by default and the row the user moved to
-  - `test_search_everywhere_ignores_stale_results`
+  - `test_search_everywhere_says_nothing_until_the_symbols_arrive`
+  - `test_search_everywhere_keeps_the_row_chosen_before_the_list_arrives`
+  - `test_search_everywhere_drops_the_symbols_of_an_earlier_query`
   - `test_search_everywhere_confirms_each_target` — a file, a symbol and an action
 - [x] **Step 2: Run them.** They fail: the actions and the fields they use do not exist. The first run with the new actions fails three tests: the category order of `shift-tab` was off by one, the language server was not ready for the first request, and the selection test passed even with the selection reset, because its chosen row was the first one.
-- [x] **Step 3: Implement** as the spec says: `NextSearchEverywhereCategory` and `PreviousSearchEverywhereCategory`, `Category` as state, `fuzzy_nucleo`, actions and files merged together, symbols merged later behind the generation guard, selection kept by target, category buttons in `searchbar_trailer`, `no_matches_text` per category. The old list stays on screen until the new one arrives, so that no "No matches" flashes while the user types.
-- [x] **Step 4: Run them.** All ten pass. With the generation guard or the kept selection removed, `test_search_everywhere_ignores_stale_results` and `test_search_everywhere_keeps_selection_across_late_results` fail.
+- [x] **Step 3: Implement** as the spec says: `NextSearchEverywhereCategory` and `PreviousSearchEverywhereCategory`, `Category` as state, `fuzzy_nucleo`, the files and actions of a query and its symbols kept apart and the list built from both when either arrives, selection kept by target, category buttons in `searchbar`'s extension point, the modal behind a workspace action.
+- [x] **Step 4: Run them.** All pass, with the tests of the `command_palette` crate.
 - [x] **Step 5: Commit.**
 
 ### Task 3: Complete Current Statement
@@ -63,9 +65,9 @@ cargo test --locked -p gpui_platform -p zed --features gpui_platform/runtime_sha
 
 - [x] **Step 1: Read IDEA's processor.** `SmartEnterProcessorWithFixers` and the Rust plug-in's `RsSmartEnterProcessor` (fetched from the public repositories) work in two ways: a statement that had to be fixed keeps the caret at its end (`f(` → `f();/*caret*/`), and a statement that needed nothing runs Start New Line. The first version inserted a newline after the punctuation; the design is corrected.
 - [x] **Step 2: Probe tree-sitter on broken lines.** The tree of an incomplete statement is error recovery, not structure: `let x = foo(1` loses its call, a block that is still open turns the whole function into one error node, a comment is swallowed. A plan that needs `MISSING` nodes, the whole file to parse, or the comment from the tree cannot work, and Zed does not close braces, so the block is open most of the time.
-- [x] **Step 3: Tests** for Rust, TypeScript and C: the punctuation and where it goes (in front of a comment and of a semicolon, after a statement of several lines, in a block that is still open), the lines that start a new line, the block result kept, the lines that change nothing, the limits, and the action through the editor.
+- [x] **Step 3: Tests** for Rust, TypeScript and C: the punctuation and where it goes (in front of a comment and of a semicolon, after a statement of several lines, in a block that is still open), the lines that start a new line, the semicolon of IDEA on a repaired block result, the lines that change nothing, the limits, and the action through the editor.
 - [x] **Step 4: Run them.** Eight of the nine fail against the first rewrite: the empty candidate was dropped from the list, a `}` closed the block of a C line to get a statement, the comment of a line was found at the wrong offset, the block result was reported for a statement in the middle of a block, and a macro call inside a `let` was taken for the statement.
-- [x] **Step 5: Implement** as the spec says: the outermost statement ending on the line, complete when it and everything up to the statement around it parse, a new line when it is complete, candidates checked by parsing the statement and what follows it, the caret after the punctuation, the report of a block tail.
+- [x] **Step 5: Implement** as the spec says: the outermost statement ending on the line, complete when it and everything up to the statement around it parse, a new line when it is complete, candidates checked by parsing the statement and what follows it, the caret after the punctuation.
 - [x] **Step 6: Run them.** All pass, with the 1307 tests of the editor crate. Ten mutations of the decisions each fail at least one test: the error after the statement, the more indented line, the statement owning the line, the block result, the ancestors of a complete node, the comment, the outermost statement, the JavaScript semicolon, the new line on unrepaired lines, the closers asked first.
 - [x] **Step 7: Measure.** In a release build the worst case of 17 parses takes 14 ms in 64 KiB, 50 ms in one function of 256 KiB and 270 ms in one function of 1 MiB. The limit of 1 MiB stays.
 - [x] **Step 8: Commit.**
@@ -76,13 +78,21 @@ cargo test --locked -p gpui_platform -p zed --features gpui_platform/runtime_sha
 
 - [x] **Step 1: Fix the test** of the first version (same request-handler mistake) and add `test_refactor_this_toggles_and_ignores_a_stale_response`, `test_refactor_this_reports_when_nothing_is_offered`, with a server whose first answer waits.
 - [x] **Step 2: Run them.** The toast test fails.
-- [x] **Step 3: Implement:** `hide_context_menu` instead of taking the menu, the toast when a current answer offers nothing. The project already leaves out the actions of other kinds (lsp_command.rs), so the second kind check is dropped and only a command and a disabled action are left out here.
+- [x] **Step 3: Implement:** `hide_context_menu` instead of taking the menu, the toast when a current answer offers nothing. The project already leaves out the actions of other kinds (lsp_command.rs), but not an action without a kind, a command or a disabled one: those are left out here.
 - [x] **Step 4: Run them.** All pass. A stale answer ignored after the selection moved and after the buffer changed, the toggle, and a disabled refactoring left out each fail a test when the decision is removed.
 - [x] **Step 5: Commit.**
 
+### Review round
+
+Two independent reviews of the whole change: by a developer used to IDEA's keymap and by a Rust staff engineer. Every finding was reproduced by a test before it was fixed.
+
+- [x] **Complete Current Statement** follows IDEA's processor in both of its ways, which the first rewrite had mixed: a statement that had to be repaired keeps the caret right after the punctuation and gets the semicolon in every language (the exception for the last expression of a block is gone), and a statement that needed nothing starts a new line. The comment of a line is read from the tree first and from the text when the tree has lost it around an error, which is also the line of a statement that does not parse; TypeScript keeps the comment inside the statement. 12 tests. Of 33 mutations of the decisions, 31 fail a test; the other two are equivalent, because Rust has no complete statement of a listed kind without a semicolon, and an anchor after replaced text lands after the inserted text from either end of the range.
+- [x] **Search Everywhere** keeps the files and actions of a query apart from its symbols and builds the list from both when either arrives, so an answer that comes first is no longer cleared. The selection is read when the list is replaced, not when the search starts. "No matches" waits for the language server. The generation guard is gone: the delegate owns the symbol search and drops it with every new query. 33 tests, and each of 9 mutations fails a test.
+- [x] **Refactor This** leaves out an action without a kind, like a command and a disabled one, and its report hides by itself. 4 tests, and each of 11 mutations fails a test.
+
 ### Task 5: Record, review, merge
 
-- [ ] `cargo fmt --all -- --check`, `./script/clippy -p gpui_platform -p command_palette -p editor -p zed --features gpui_platform/runtime_shaders`, the three test commands without a filter.
+- [x] `cargo fmt --all -- --check`, `./script/clippy -p gpui_platform -p command_palette -p editor -p zed --features gpui_platform/runtime_shaders`, the three test commands without a filter: 33, 1310 and 152 tests pass, 0 failed; clippy is clean and `cargo fmt` reports only the diff of `main` in `crates/zed/src/zed.rs`.
 - [ ] Update `docs/keymap-compatibility/README.md`: the new rows, the three workflows and their limits, the deferred list.
 - [ ] Update the pull request (title, body with the evidence, release notes), mark it ready, remove the review marker, merge.
 - [ ] `cargo clean` in the worktree, close the plan files of the earlier pull requests, update the notes.

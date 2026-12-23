@@ -8,6 +8,7 @@ use language::{InputEdit, ToTreeSitterPoint};
 const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
 const MAX_LINE_BYTES: usize = 1024;
 const CLOSERS: [&str; 3] = [")", "]", "}"];
+const COMMENT_KINDS: &[&str] = &["line_comment", "block_comment", "comment"];
 const STATEMENT_KINDS: &[&str] = &[
     "let_declaration",
     "lexical_declaration",
@@ -33,29 +34,52 @@ enum Completion {
     Edit(Range<usize>, String),
 }
 
-/// The offset of the comment that ends the line, if the line has one.
-fn trailing_comment(line: &str) -> Option<usize> {
+/// The offset in `text` of the comment that ends the line, if the line has one. The tree knows
+/// strings and characters exactly, but around an error it can lose the comment, so the line is
+/// scanned as a last resort. A wrong answer only makes every candidate fail.
+fn trailing_comment(
+    text: &str,
+    line_start: usize,
+    line_end: usize,
+    end: usize,
+    root: language::Node<'_>,
+) -> Option<usize> {
+    root.descendant_for_byte_range(end - 1, end)
+        .filter(|node| COMMENT_KINDS.contains(&node.kind()) && node.start_byte() >= line_start)
+        .map(|node| node.start_byte())
+        .or_else(|| comment_in_text(&text[line_start..line_end]).map(|index| line_start + index))
+}
+
+/// The offset of the comment that ends the line, found in the text alone.
+fn comment_in_text(line: &str) -> Option<usize> {
     let mut in_string = false;
-    let mut previous = ' ';
+    let mut backslashes = 0;
     let mut characters = line.char_indices().peekable();
     while let Some((index, character)) = characters.next() {
-        if character == '"' && previous != '\\' {
-            in_string = !in_string;
-        } else if character == '/' && !in_string {
-            if previous == '/' {
-                return Some(index - 1);
-            }
-            if characters.peek().is_some_and(|(_, next)| *next == '*') {
-                let rest = &line[index + 2..];
-                if rest
-                    .find("*/")
-                    .is_none_or(|end| rest[end + 2..].trim().is_empty())
-                {
+        let escaped = backslashes % 2 == 1;
+        backslashes = if character == '\\' {
+            backslashes + 1
+        } else {
+            0
+        };
+        match character {
+            '"' if !escaped => in_string = !in_string,
+            '/' if !in_string => {
+                if characters.peek().is_some_and(|(_, next)| *next == '/') {
                     return Some(index);
                 }
+                if characters.peek().is_some_and(|(_, next)| *next == '*') {
+                    let rest = &line[index + 2..];
+                    if rest
+                        .find("*/")
+                        .is_none_or(|end| rest[end + 2..].trim().is_empty())
+                    {
+                        return Some(index);
+                    }
+                }
             }
+            _ => {}
         }
-        previous = character;
     }
     None
 }
@@ -66,13 +90,10 @@ fn is_statement(kind: &str) -> bool {
 
 /// The outermost statement that ends at `end`: an expression of a declaration, such as a
 /// macro call, is a statement of its own in the tree.
-fn statement_ending_at(root: language::Node<'_>, end: usize) -> Option<language::Node<'_>> {
+fn statement_ending_before(root: language::Node<'_>, end: usize) -> Option<language::Node<'_>> {
     let mut node = root.descendant_for_byte_range(end.checked_sub(1)?, end)?;
-    if node.end_byte() > end {
-        return None;
-    }
     let mut statement = None;
-    while node.start_byte() < end {
+    loop {
         if is_statement(node.kind()) {
             statement = Some(node);
         }
@@ -85,6 +106,20 @@ fn statement_ending_at(root: language::Node<'_>, end: usize) -> Option<language:
         node = parent;
     }
     statement
+}
+
+/// The statement that ends at `end`, or right after the `comment` bytes that follow it on the
+/// line: some grammars keep a trailing comment inside the statement.
+fn statement_ending_at(
+    root: language::Node<'_>,
+    end: usize,
+    comment: usize,
+) -> Option<language::Node<'_>> {
+    statement_ending_before(root, end).or_else(|| {
+        (comment > 0)
+            .then(|| statement_ending_before(root, end + comment))
+            .flatten()
+    })
 }
 
 /// Whether the node and everything up to the statement around it parse without errors.
@@ -120,27 +155,6 @@ fn error_follows(statement: language::Node<'_>, end: usize) -> bool {
         node = parent;
     }
     false
-}
-
-/// Whether an expression statement is the last one of its block, where Rust needs no
-/// semicolon after it.
-fn is_block_tail(mut node: language::Node<'_>) -> bool {
-    loop {
-        let Some(parent) = node.parent() else {
-            return false;
-        };
-        let mut sibling = node.next_sibling();
-        while let Some(next) = sibling {
-            if next.is_named() && !next.is_extra() {
-                return false;
-            }
-            sibling = next.next_sibling();
-        }
-        if parent.is_error() || parent.kind() == "block" {
-            return true;
-        }
-        node = parent;
-    }
 }
 
 /// The closers to try in front of the semicolon, the ones that the brackets of the line leave
@@ -207,19 +221,24 @@ fn statement_completion(language: &Language, text: &str, caret: usize) -> Option
         let mut tree = parser.parse(text.as_bytes(), None)?;
         let root = tree.root_node();
         // The punctuation goes after the code, in front of a comment and of a semicolon that
-        // does not directly follow the code. A candidate that puts it wrong does not parse,
-        // so the comment can be found without the tree, which is unreliable around an error.
+        // does not directly follow the code.
+        let comment = trailing_comment(text, line_start, line_end, end, root);
         let semicolon = usize::from(text[..end].ends_with(';'));
-        let comment = trailing_comment(&text[line_start..line_end]).map(|index| line_start + index);
         let code_end = comment.unwrap_or(end - semicolon);
         let close_end = line_start + text[line_start..code_end].trim_end().len();
-        let statement = statement_ending_at(root, end);
+        if close_end == line_start {
+            return Some(Completion::NewLine);
+        }
+        // A comment is not part of the statement, so the statement ends with the code.
+        let statement_end = comment.map_or(end, |_| close_end);
+        let comment_length = comment.map_or(0, |_| end - close_end);
+        let statement = statement_ending_at(root, statement_end, comment_length);
         let complete = match statement {
             Some(statement) => is_complete(statement),
             None => {
-                let mut node = root.descendant_for_byte_range(end - 1, end)?;
+                let mut node = root.descendant_for_byte_range(statement_end - 1, statement_end)?;
                 while let Some(parent) = node.parent() {
-                    if parent.end_byte() != end {
+                    if parent.end_byte() != statement_end {
                         break;
                     }
                     node = parent;
@@ -229,7 +248,10 @@ fn statement_completion(language: &Language, text: &str, caret: usize) -> Option
         };
         if complete {
             return Some(
-                if semicolon_optional && statement.is_some() && !text[..end].ends_with(';') {
+                if semicolon_optional
+                    && statement.is_some()
+                    && !text[..statement_end].ends_with(';')
+                {
                     Completion::Edit(close_end..close_end, ";".into())
                 } else {
                     Completion::NewLine
@@ -238,7 +260,8 @@ fn statement_completion(language: &Language, text: &str, caret: usize) -> Option
         }
 
         let line = &text[line_start..close_end];
-        let new_line_when_unrepaired = line.trim().is_empty() || text[..end].ends_with(['{', '}']);
+        let new_line_when_unrepaired =
+            line.trim().is_empty() || text[..statement_end].ends_with(['{', '}']);
         let replaced_end = if comment.is_some() { close_end } else { end };
         if continues_on_following_lines(text, line_end, line.len() - line.trim_start().len()) {
             return new_line_when_unrepaired.then_some(Completion::NewLine);
@@ -272,7 +295,7 @@ fn statement_completion(language: &Language, text: &str, caret: usize) -> Option
             let new_end = close_end + suffix.len();
             // The statement has to be the one on the line: a candidate must not close the block
             // around it and leave the semicolon on its own.
-            let Some(completed) = statement_ending_at(root, new_end)
+            let Some(completed) = statement_ending_before(root, new_end)
                 .filter(|node| node.start_byte() < close_end && is_complete(*node))
             else {
                 continue;
@@ -280,22 +303,7 @@ fn statement_completion(language: &Language, text: &str, caret: usize) -> Option
             if error_follows(completed, new_end) {
                 continue;
             }
-            // A Rust expression that ends its block returns its value: a semicolon would
-            // take the value away.
-            let keeps_value = completed.kind() == "expression_statement"
-                && completed
-                    .named_child(0)
-                    .is_none_or(|child| child.kind() != "macro_invocation");
-            let keep_semicolon = !keeps_value
-                || language.lsp_id() != "rust"
-                || semicolon == 1
-                || !is_block_tail(completed);
-            let inserted = if keep_semicolon { suffix } else { closers };
-            return Some(if inserted.is_empty() {
-                Completion::NewLine
-            } else {
-                Completion::Edit(close_end..replaced_end, inserted)
-            });
+            return Some(Completion::Edit(close_end..replaced_end, suffix));
         }
         new_line_when_unrepaired.then_some(Completion::NewLine)
     })
@@ -306,12 +314,10 @@ fn statement_completion(language: &Language, text: &str, caret: usize) -> Option
 fn continues_on_following_lines(text: &str, line_end: usize, indent: usize) -> bool {
     text[line_end..]
         .lines()
-        .skip(1)
-        .filter_map(|line| {
+        .find_map(|line| {
             let content = line.trim_end();
             (!content.trim().is_empty()).then(|| content.len() - content.trim_start().len())
         })
-        .next()
         .is_some_and(|next_indent| next_indent > indent)
 }
 
@@ -440,7 +446,7 @@ mod tests {
             ),
             (
                 "fn main() {\n    foo(bar(baz(1ˇ\n}",
-                "fn main() {\n    foo(bar(baz(1)))ˇ\n}",
+                "fn main() {\n    foo(bar(baz(1)));ˇ\n}",
             ),
             (
                 "fn main() {\n    foo(1ˇ\n    bar();\n}",
@@ -513,13 +519,20 @@ mod tests {
             "fn main() {\n    foo();\n}ˇ",
             "fn main() {\n    ˇ\n}",
             "fn main() {\n    // noteˇ\n}",
-            // A Rust expression that ends its block is a statement without a semicolon.
+            // A statement that parses is left alone, also where IDEA would still add a
+            // semicolon: after the last expression of a block it takes the value away.
             "fn value() -> i32 {\n    42ˇ\n}",
+            "fn value() -> i32 {\n    compute(x);\n    42ˇ\n}",
             // The block is usually still open while its lines are written.
             "fn main() {\n    let x = 42;ˇ",
             "fn main() {\n    if x == 1 {ˇ",
-            "fn value() -> i32 {\n    compute(x)ˇ",
             "fn main() {\n    // noteˇ",
+            "fn main() {\n    let x = 42; // doneˇ",
+            "fn main() {\n    let x = foo(1); // doneˇ",
+            "fn main() {\n    let x = 42; /* done */ˇ",
+            "fn main() { // noteˇ",
+            // A comment is not part of the statement, so an error elsewhere does not matter.
+            "fn a() {\n    let x = ;\n}\nfn b() {\n    foo(1); // noteˇ\n}",
             "fn main() {\n    foo();\n}ˇ\n",
         ] {
             assert_eq!(rust(marked), Outcome::NewLine, "{marked:?}");
@@ -527,15 +540,21 @@ mod tests {
     }
 
     #[test]
-    fn test_complete_statement_keeps_rust_block_results() {
+    fn test_complete_statement_adds_ideas_semicolon_to_block_results() {
+        // IDEA adds the semicolon to every statement that it has to fix, and a block that is
+        // still open makes the parser ask for one. The value of the block is lost as in IDEA.
         for (marked, expected) in [
             (
                 "fn value() -> i32 {\n    compute(xˇ\n}",
-                "fn value() -> i32 {\n    compute(x)ˇ\n}",
+                "fn value() -> i32 {\n    compute(x);ˇ\n}",
+            ),
+            (
+                "fn value() -> i32 {\n    compute(x)ˇ",
+                "fn value() -> i32 {\n    compute(x);ˇ",
             ),
             (
                 "fn main() {\n    if x == 1 {\n        foo(1ˇ\n    }\n}",
-                "fn main() {\n    if x == 1 {\n        foo(1)ˇ\n    }\n}",
+                "fn main() {\n    if x == 1 {\n        foo(1);ˇ\n    }\n}",
             ),
         ] {
             assert_eq!(
@@ -581,6 +600,14 @@ mod tests {
                 "function f() {\n  return x;ˇ\n}\n",
             ),
             ("const x = 42 // noteˇ\n", "const x = 42;ˇ // note\n"),
+            (
+                "function f() {\n  foo() // noteˇ\n}\n",
+                "function f() {\n  foo();ˇ // note\n}\n",
+            ),
+            (
+                "function f() {\n  foo(1 // noteˇ\n}\n",
+                "function f() {\n  foo(1);ˇ // note\n}\n",
+            ),
         ] {
             assert_eq!(
                 complete(marked, &typescript),
@@ -589,6 +616,19 @@ mod tests {
             );
         }
         assert_eq!(complete("foo();ˇ\n", &typescript), Outcome::NewLine);
+        // The statement goes on after the line: nothing is put in the middle of it.
+        assert_eq!(
+            complete("const x = foo(\n  bar(1,ˇ\n  2)\n);\n", &typescript),
+            Outcome::NewLine
+        );
+        assert_eq!(
+            complete("foo(); // noteˇ\nfunction f( {\n", &typescript),
+            Outcome::NewLine
+        );
+        assert_eq!(
+            complete("const s = 'it\'s'; foo(1 // noteˇ\n", &typescript),
+            Outcome::Text("const s = 'it\'s'; foo(1);ˇ // note\n".to_owned())
+        );
         assert_eq!(
             complete("if (x) foo()ˇ\n", &typescript),
             Outcome::Text("if (x) foo();ˇ\n".to_owned())
@@ -631,6 +671,76 @@ mod tests {
         );
         assert_eq!(complete("int x = 42;ˇ\n", &c), Outcome::NewLine);
         assert_eq!(complete("helloˇ", &language::PLAIN_TEXT), Outcome::Nothing);
+        let go = Language::new(
+            LanguageConfig {
+                name: "Go".into(),
+                ..Default::default()
+            },
+            Some(tree_sitter_go::LANGUAGE.into()),
+        );
+        // A language with a grammar that the command does not know is left alone too.
+        assert_eq!(
+            complete("func main() {\n\tfoo(1ˇ\n}\n", &go),
+            Outcome::Nothing
+        );
+        assert_eq!(
+            complete("func main() {\n\tfoo(1)ˇ\n}\n", &go),
+            Outcome::Nothing
+        );
+    }
+
+    #[test]
+    fn test_closers() {
+        assert_eq!(closers("foo(bar(1)")[0], ")");
+        assert_eq!(closers("foo(bar(1")[0], "))");
+        assert_eq!(closers("foo(1)")[0], "");
+    }
+
+    #[test]
+    fn test_comment_in_text() {
+        assert_eq!(
+            comment_in_text("let s = \"a\\\\\"; foo(1 // note"),
+            Some("let s = \"a\\\\\"; foo(1 ".len())
+        );
+        assert_eq!(
+            comment_in_text("foo(\"a\\\" /* in the string */\") // note"),
+            Some("foo(\"a\\\" /* in the string */\") ".len())
+        );
+        assert_eq!(comment_in_text("open(\"https://example.com/path\""), None);
+        assert_eq!(
+            comment_in_text("let x = 42; /* done */ "),
+            Some("let x = 42; ".len())
+        );
+        assert_eq!(comment_in_text("let x = /* a */ 42"), None);
+        assert_eq!(comment_in_text("let x = 42"), None);
+    }
+
+    #[test]
+    fn test_complete_statement_finds_the_comment_behind_strings() {
+        for (marked, expected) in [
+            (
+                "fn main() {\n    foo(bar('\"') // noteˇ\n}",
+                "fn main() {\n    foo(bar('\"'));ˇ // note\n}",
+            ),
+            (
+                "fn main() {\n    let s = \"a\\\\\"; foo(1 // noteˇ\n}",
+                "fn main() {\n    let s = \"a\\\\\"; foo(1);ˇ // note\n}",
+            ),
+            (
+                "fn main() {\n    open(\"https://example.com/path\"ˇ\n}",
+                "fn main() {\n    open(\"https://example.com/path\");ˇ\n}",
+            ),
+            (
+                "fn main() {\n    let c = '/'; foo(1 /* done */ˇ\n}",
+                "fn main() {\n    let c = '/'; foo(1);ˇ /* done */\n}",
+            ),
+        ] {
+            assert_eq!(
+                rust(marked),
+                Outcome::Text(expected.to_owned()),
+                "{marked:?}"
+            );
+        }
     }
 
     #[test]
@@ -649,7 +759,10 @@ mod tests {
             Outcome::Text(format!("{before_caret});ˇ{after_caret}")),
         );
 
-        let oversized = format!("fn f() {{}}\n{}ˇ", "x".repeat(MAX_DOCUMENT_BYTES));
+        let oversized = format!(
+            "{}fn main() {{\n    foo(1ˇ\n}}\n",
+            "// padding\n".repeat(MAX_DOCUMENT_BYTES / 11)
+        );
         assert_eq!(complete(&oversized, &language), Outcome::Nothing);
 
         let long_line = format!("fn main() {{\n    let x = foo(1{}ˇ\n}}\n", " ".repeat(1024));
@@ -679,6 +792,10 @@ mod tests {
         cx.assert_editor_state("fn main() {\n    let x = 42;ˇ\n}");
         cx.dispatch_action(Undo);
         cx.assert_editor_state("fn main() {\n    let x = 42ˇ\n}");
+
+        cx.set_state("fn main() {\n    foo(1  ;ˇ\n}");
+        cx.dispatch_action(CompleteCurrentStatement);
+        cx.assert_editor_state("fn main() {\n    foo(1);ˇ\n}");
 
         cx.set_state("fn main() {\n    let x = 42;ˇ\n}");
         cx.dispatch_action(CompleteCurrentStatement);

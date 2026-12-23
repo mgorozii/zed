@@ -118,6 +118,15 @@ struct SearchResult {
 }
 
 impl SearchResult {
+    fn clone_result(&self) -> Self {
+        Self {
+            title: self.title.clone(),
+            detail: self.detail.clone(),
+            score: self.score,
+            target: self.target.clone_target(),
+        }
+    }
+
     fn category(&self) -> Category {
         match &self.target {
             Target::File(_) => Category::Files,
@@ -190,10 +199,12 @@ impl SearchEverywhereModal {
                 recent,
                 previous_focus,
                 results: Vec::new(),
+                listed: Vec::new(),
+                symbols: Vec::new(),
                 category: Category::default(),
                 selected: 0,
-                generation: 0,
                 symbol_search: None,
+                symbols_pending: false,
             };
             let picker = cx.new(|cx| {
                 Picker::uniform_list(delegate, window, cx)
@@ -266,8 +277,13 @@ struct SearchDelegate {
     results: Vec<SearchResult>,
     category: Category,
     selected: usize,
-    generation: u64,
+    /// The files and actions of the query, and its symbols once the language server has
+    /// answered. The list is built again whenever one of them arrives.
+    listed: Vec<SearchResult>,
+    symbols: Vec<SearchResult>,
     symbol_search: Option<Task<()>>,
+    /// The language server is still answering, so an empty list is not the final one.
+    symbols_pending: bool,
 }
 
 fn select_category(
@@ -284,23 +300,20 @@ fn select_category(
 }
 
 impl SearchDelegate {
-    /// Adds the results of the current query to the list. The selected target stays selected
-    /// when the new list still has it.
-    fn merge(
-        &mut self,
-        generation: u64,
-        kept_target: Option<&Target>,
-        results: impl IntoIterator<Item = SearchResult>,
-    ) {
-        if self.generation != generation {
-            return;
-        }
-        let kept_target = kept_target.map(|target| target.clone_target()).or_else(|| {
-            self.results
-                .get(self.selected)
-                .map(|result| result.target.clone_target())
-        });
-        for result in results {
+    /// Builds the list from the files, actions and symbols found so far. It runs whenever a
+    /// part of them arrives, so the selected target stays selected when the new list has it.
+    fn combine(&mut self) {
+        let kept_target = self
+            .results
+            .get(self.selected)
+            .map(|result| result.target.clone_target());
+        self.results.clear();
+        for result in self
+            .listed
+            .iter()
+            .chain(self.symbols.iter())
+            .map(SearchResult::clone_result)
+        {
             let count = self
                 .results
                 .iter()
@@ -361,6 +374,10 @@ impl PickerDelegate for SearchDelegate {
     }
 
     fn no_matches_text(&self, _: &mut Window, _: &mut App) -> Option<SharedString> {
+        // "No matching symbols" would be wrong while the language server is still answering.
+        if self.symbols_pending {
+            return None;
+        }
         Some(
             match self.category {
                 Category::All => "No matches",
@@ -390,20 +407,14 @@ impl PickerDelegate for SearchDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
-        self.generation += 1;
-        let generation = self.generation;
         self.symbol_search = None;
-        // The selected row stays selected across late results, category switches and query
-        // changes as long as the new list has it.
-        let kept_target = self
-            .results
-            .get(self.selected)
-            .map(|result| result.target.clone_target());
+        self.symbols.clear();
+        self.symbols_pending = self.category.includes(Category::Symbols);
         let query = query.trim().to_owned();
 
         if query.is_empty() {
             let path_style = self.project.read(cx).path_style(cx);
-            let recent = self
+            self.listed = self
                 .recent
                 .iter()
                 .map(|path| SearchResult {
@@ -412,9 +423,8 @@ impl PickerDelegate for SearchDelegate {
                     score: 0.,
                     target: Target::File(path.clone()),
                 })
-                .collect::<Vec<_>>();
-            self.results.clear();
-            self.merge(generation, kept_target.as_ref(), recent);
+                .collect();
+            self.combine();
             return Task::ready(());
         }
 
@@ -484,16 +494,11 @@ impl PickerDelegate for SearchDelegate {
                 None => Vec::new(),
             };
             picker
-                .update(cx, |picker, cx| {
+                .update(cx, |picker, _| {
                     let delegate = &mut picker.delegate;
                     let action_results = delegate.action_results(action_matches);
-                    delegate.results.clear();
-                    delegate.merge(
-                        generation,
-                        kept_target.as_ref(),
-                        action_results.into_iter().chain(file_results),
-                    );
-                    cx.notify();
+                    delegate.listed = action_results.into_iter().chain(file_results).collect();
+                    delegate.combine();
                 })
                 .log_err();
         });
@@ -512,9 +517,8 @@ impl PickerDelegate for SearchDelegate {
                 .to_owned();
             let path_style = self.project.read(cx).path_style(cx);
             self.symbol_search = Some(cx.spawn_in(window, async move |picker, cx| {
-                let Some(symbols) = symbols.await.log_err() else {
-                    return;
-                };
+                // A failed request is a query without symbols.
+                let symbols = symbols.await.log_err().unwrap_or_default();
                 let candidates = symbols
                     .iter()
                     .enumerate()
@@ -527,27 +531,29 @@ impl PickerDelegate for SearchDelegate {
                         async move { match_strings(&candidates, &name, string_options()) },
                     )
                     .await;
+                let results = matches.into_iter().filter_map(|string_match| {
+                    let symbol = symbols.get(string_match.candidate_id)?;
+                    let detail = match &symbol.path {
+                        SymbolLocation::InProject(path) => {
+                            path.path.display(path_style).to_string()
+                        }
+                        SymbolLocation::OutsideProject { abs_path, .. } => {
+                            abs_path.display().to_string()
+                        }
+                    };
+                    Some(SearchResult {
+                        title: symbol.name.clone(),
+                        detail,
+                        score: string_match.score,
+                        target: Target::Symbol(symbol.clone()),
+                    })
+                });
                 picker
                     .update(cx, |picker, cx| {
                         let delegate = &mut picker.delegate;
-                        let results = matches.into_iter().filter_map(|string_match| {
-                            let symbol = symbols.get(string_match.candidate_id)?;
-                            let detail = match &symbol.path {
-                                SymbolLocation::InProject(path) => {
-                                    path.path.display(path_style).to_string()
-                                }
-                                SymbolLocation::OutsideProject { abs_path, .. } => {
-                                    abs_path.display().to_string()
-                                }
-                            };
-                            Some(SearchResult {
-                                title: symbol.name.clone(),
-                                detail,
-                                score: string_match.score,
-                                target: Target::Symbol(symbol.clone()),
-                            })
-                        });
-                        delegate.merge(generation, None, results);
+                        delegate.symbols = results.collect();
+                        delegate.symbols_pending = false;
+                        delegate.combine();
                         cx.notify();
                     })
                     .log_err();
@@ -717,7 +723,7 @@ mod tests {
     use project::{FakeFs, ProjectPath};
     use serde_json::json;
     use settings::KeymapFile;
-    use std::{path::Path, time::Duration};
+    use std::{cell::Cell, path::Path, rc::Rc, time::Duration};
     use workspace::MultiWorkspace;
 
     const TEST_KEYMAP: &str = r#"[
@@ -832,12 +838,12 @@ mod tests {
     }
 
     /// Answers `workspace/symbol` with symbols named like the query, all in `dir/other.rs`.
-    /// With a delay, the answer waits on the clock of the test executor.
+    /// An answer waits for its `delay` on the clock of the test executor.
     #[allow(deprecated)]
     async fn serve_symbols(
         cx: &mut VisualTestContext,
         fake_servers: &mut UnboundedReceiver<lsp::FakeLanguageServer>,
-        delay: Duration,
+        delay: impl Fn(&str) -> Duration + Send + 'static,
     ) {
         let server = fake_servers
             .next()
@@ -859,12 +865,10 @@ mod tests {
                     ),
                 })
                 .collect::<Vec<_>>();
-            let delayed = !delay.is_zero();
+            let delay = delay(&params.query);
             let timer = cx.background_executor().timer(delay);
             async move {
-                if delayed {
-                    timer.await;
-                }
+                timer.await;
                 Ok(Some(lsp::WorkspaceSymbolResponse::Flat(symbols)))
             }
         });
@@ -939,6 +943,29 @@ mod tests {
         })
     }
 
+    fn empty_text(
+        picker: &Entity<Picker<SearchDelegate>>,
+        cx: &mut VisualTestContext,
+    ) -> Option<String> {
+        picker
+            .update_in(cx, |picker, window, cx| {
+                picker.delegate.no_matches_text(window, cx)
+            })
+            .map(|text| text.to_string())
+    }
+
+    /// Counts how often the picker asks to be drawn again from now on.
+    fn count_redraws(
+        picker: &Entity<Picker<SearchDelegate>>,
+        cx: &mut VisualTestContext,
+    ) -> Rc<Cell<usize>> {
+        let count = Rc::new(Cell::new(0));
+        let counted = count.clone();
+        cx.update(|_, cx| cx.observe(picker, move |_, _| counted.set(counted.get() + 1)))
+            .detach();
+        count
+    }
+
     /// The project-relative path of the open file.
     fn active_file(cx: &VisualTestContext, workspace: &Entity<Workspace>) -> Option<String> {
         workspace.read_with(cx, |workspace, cx| {
@@ -988,7 +1015,7 @@ mod tests {
     #[gpui::test]
     async fn test_search_everywhere_finds_actions_and_symbols(cx: &mut TestAppContext) {
         let (_project, mut fake_servers, cx, workspace) = setup(cx).await;
-        serve_symbols(cx, &mut fake_servers, Duration::ZERO).await;
+        serve_symbols(cx, &mut fake_servers, |_| Duration::ZERO).await;
         let picker = open(cx, &workspace);
 
         set_query(&picker, "backspace", cx);
@@ -1080,7 +1107,7 @@ mod tests {
     #[gpui::test]
     async fn test_search_everywhere_confirm_does_not_wait_for_symbols(cx: &mut TestAppContext) {
         let (_project, mut fake_servers, cx, workspace) = setup(cx).await;
-        serve_symbols(cx, &mut fake_servers, Duration::from_secs(1)).await;
+        serve_symbols(cx, &mut fake_servers, |_| Duration::from_secs(1)).await;
         let picker = open(cx, &workspace);
 
         set_query(&picker, "file", cx);
@@ -1100,7 +1127,7 @@ mod tests {
     #[gpui::test]
     async fn test_search_everywhere_keeps_selection_across_late_results(cx: &mut TestAppContext) {
         let (_project, mut fake_servers, cx, workspace) = setup(cx).await;
-        serve_symbols(cx, &mut fake_servers, Duration::from_secs(1)).await;
+        serve_symbols(cx, &mut fake_servers, |_| Duration::from_secs(1)).await;
         let picker = open(cx, &workspace);
 
         set_query(&picker, "statement", cx);
@@ -1124,32 +1151,71 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_search_everywhere_ignores_stale_results(cx: &mut TestAppContext) {
+    async fn test_search_everywhere_says_nothing_until_the_symbols_arrive(cx: &mut TestAppContext) {
+        let (_project, mut fake_servers, cx, workspace) = setup(cx).await;
+        serve_symbols(cx, &mut fake_servers, |_| Duration::from_secs(1)).await;
+        let picker = open(cx, &workspace);
+
+        // Nothing matches, and the language server has not answered yet.
+        set_query(&picker, "zzz", cx);
+        assert_eq!(empty_text(&picker, cx), None);
+        let redraws = count_redraws(&picker, cx);
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(empty_text(&picker, cx).as_deref(), Some("No matches"));
+        // The text only shows because the picker asks to be drawn again.
+        assert!(redraws.get() > 0);
+    }
+
+    #[gpui::test]
+    async fn test_search_everywhere_keeps_the_row_chosen_before_the_list_arrives(
+        cx: &mut TestAppContext,
+    ) {
         let (_project, _fake_servers, cx, workspace) = setup(cx).await;
         let picker = open(cx, &workspace);
-        set_query(&picker, "statement completion", cx);
+        set_query(&picker, "statement", cx);
+        let chosen = titles(&picker, cx)[1].clone();
 
-        picker.update_in(cx, |picker, _, _| {
-            let generation = picker.delegate.generation;
-            picker.delegate.merge(
-                generation - 1,
-                None,
-                [SearchResult {
-                    title: "stale".into(),
-                    detail: String::new(),
-                    score: f64::MAX,
-                    target: Target::Action(NextSearchEverywhereCategory.boxed_clone()),
-                }],
-            );
+        // The old list is still on screen when the row is chosen.
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("statement", window, cx)
         });
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_selected_index(1, None, true, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(selected_title(&picker, cx), chosen);
+    }
 
-        assert_eq!(titles(&picker, cx), ["dir/statement_completion.rs"]);
+    #[gpui::test]
+    async fn test_search_everywhere_drops_the_symbols_of_an_earlier_query(cx: &mut TestAppContext) {
+        let (_project, mut fake_servers, cx, workspace) = setup(cx).await;
+        // The answer to the query before the last one is the slower one.
+        serve_symbols(cx, &mut fake_servers, |query| {
+            Duration::from_secs(if query == "file" { 2 } else { 1 })
+        })
+        .await;
+        let picker = open(cx, &workspace);
+
+        set_query(&picker, "file", cx);
+        set_query(&picker, "statement", cx);
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        let found = titles(&picker, cx);
+        assert!(found.contains(&"statement".to_string()));
+        assert!(!found.contains(&"file_symbol".to_string()));
+
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        let found = titles(&picker, cx);
+        assert!(found.contains(&"statement".to_string()));
+        assert!(!found.contains(&"file_symbol".to_string()));
     }
 
     #[gpui::test]
     async fn test_search_everywhere_confirms_each_target(cx: &mut TestAppContext) {
         let (_project, mut fake_servers, cx, workspace) = setup(cx).await;
-        serve_symbols(cx, &mut fake_servers, Duration::ZERO).await;
+        serve_symbols(cx, &mut fake_servers, |_| Duration::ZERO).await;
 
         let picker = open(cx, &workspace);
         set_query(&picker, "statement completion", cx);
