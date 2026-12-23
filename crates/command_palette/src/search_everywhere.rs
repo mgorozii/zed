@@ -74,7 +74,7 @@ impl Category {
     }
 }
 
-fn string_options() -> StringMatchOptions<'static> {
+fn string_options() -> StringMatchOptions {
     StringMatchOptions {
         max_results: MaxResults::limit::<MAX_RESULTS>(),
         ..Default::default()
@@ -431,11 +431,11 @@ impl PickerDelegate for SearchDelegate {
         // Actions and files arrive together, so that the first list is already in its final
         // order: Enter right after typing must open the row that was on screen.
         let action_matches = self.category.includes(Category::Actions).then(|| {
-            let candidates = self.action_candidates.clone();
+            let candidates = Arc::new(self.action_candidates.clone());
             let query = normalize_action_query(&query);
             let executor = cx.background_executor().clone();
             cx.background_spawn(async move {
-                match_strings_async(&candidates, &query, string_options(), executor).await
+                match_strings_async(candidates, &query, string_options(), executor).await
             })
         });
         let file_matches = self.category.includes(Category::Files).then(|| {
@@ -455,7 +455,7 @@ impl PickerDelegate for SearchDelegate {
             let executor = cx.background_executor().clone();
             cx.background_spawn(async move {
                 fuzzy_nucleo::match_path_sets(
-                    &candidate_sets,
+                    candidate_sets,
                     &query,
                     &None,
                     PathMatchOptions {

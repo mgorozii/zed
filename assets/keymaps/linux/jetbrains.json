@@ -143,7 +143,6 @@
       "ctrl-space": "editor::ShowCompletions",
       "ctrl-q": "editor::Hover",
       "ctrl-p": "editor::ShowSignatureHelp",
-      "ctrl-\\": "assistant::InlineAssist",
       "ctrl-alt-h": "call_hierarchy::ShowIncomingCalls",
       "alt-shift-c": "editor::ShowLocalHistory", // Recent Changes
       "ctrl-alt-shift-t": "editor::RefactorThis",
