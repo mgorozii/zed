@@ -146,6 +146,14 @@
       "ctrl-\\": "assistant::InlineAssist",
       "ctrl-alt-h": "call_hierarchy::ShowIncomingCalls",
       "alt-shift-c": "editor::ShowLocalHistory", // Recent Changes
+      "ctrl-alt-shift-t": "editor::RefactorThis",
+    },
+  },
+  {
+    // Complete Current Statement. The excluded editors have their own `ctrl-shift-enter` actions in the default keymap.
+    "context": "Editor && mode == full && !jupyter && !AcpThread && !InlineAssistant && !GitDiff && !CommitEditor && !GitCommit && !NotebookEditor",
+    "bindings": {
+      "ctrl-shift-enter": "editor::CompleteCurrentStatement",
     },
   },
   {
@@ -203,7 +211,7 @@
       "ctrl-k": "git_panel::FocusEditor",
       "ctrl-shift-n": "file_finder::Toggle",
       "ctrl-shift-a": "command_palette::Toggle",
-      "shift shift": "command_palette::Toggle",
+      "shift shift": "command_palette::SearchEverywhere",
       "ctrl-alt-shift-n": "project_symbols::Toggle",
       "alt-0": "git_panel::ToggleFocus",
       "alt-1": "project_panel::ToggleFocus",

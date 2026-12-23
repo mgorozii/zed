@@ -2203,7 +2203,7 @@ impl CodeActionsMenu {
                 ContextMenuOrigin::GutterIndicator(*row)
             }
             Some(CodeActionSource::QuickActionBar) => ContextMenuOrigin::QuickActionBar,
-            None => ContextMenuOrigin::Cursor,
+            Some(CodeActionSource::Refactor) | None => ContextMenuOrigin::Cursor,
         }
     }
 

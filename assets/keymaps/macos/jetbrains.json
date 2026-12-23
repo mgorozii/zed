@@ -214,6 +214,15 @@
       "cmd-\\": "assistant::InlineAssist",
       "ctrl-alt-h": "call_hierarchy::ShowIncomingCalls",
       "alt-shift-c": "editor::ShowLocalHistory", // Recent Changes
+      "ctrl-t": "editor::RefactorThis",
+    },
+  },
+  {
+    // Complete Current Statement. The excluded editors have their own `cmd-shift-enter` actions in the default keymap.
+    "context": "Editor && mode == full && !AcpThread && !InlineAssistant && !GitDiff && !CommitEditor && !GitCommit && !NotebookEditor && !RatePredictionsModal",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-shift-enter": "editor::CompleteCurrentStatement",
     },
   },
   {
@@ -275,7 +284,7 @@
       "cmd-k": "git_panel::FocusEditor",
       "cmd-shift-o": "file_finder::Toggle",
       "cmd-shift-a": "command_palette::Toggle",
-      "shift shift": "command_palette::Toggle",
+      "shift shift": "command_palette::SearchEverywhere",
       "cmd-alt-o": "project_symbols::Toggle", // JetBrains: Go to Symbol
       "cmd-o": "project_symbols::Toggle", // JetBrains: Go to Class
       "cmd-1": "project_panel::ToggleFocus",

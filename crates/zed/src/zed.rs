@@ -6574,7 +6574,11 @@ mod tests {
                 EDITOR,
                 &["pane::ActivateNextItem", "pane::ActivateNextItem"],
             ),
-            ("shift shift", WORKSPACE, &["command_palette::Toggle"]),
+            (
+                "shift shift",
+                WORKSPACE,
+                &["command_palette::SearchEverywhere"],
+            ),
             (
                 "cmd-alt-n",
                 PROJECT_PANEL,
@@ -6670,6 +6674,44 @@ mod tests {
             ),
             ("cmd-n", AGENT_PANEL, &["agent::NewThread"]),
             ("cmd-shift-e", AGENT_PANEL, &["project_panel::ToggleFocus"]),
+            (
+                "cmd-shift-enter",
+                EDITOR,
+                &["editor::CompleteCurrentStatement", "editor::NewlineAbove"],
+            ),
+            (
+                "ctrl-t",
+                EDITOR,
+                &["editor::RefactorThis", "editor::Transpose"],
+            ),
+            (
+                "cmd-shift-enter",
+                AGENT_EDITOR,
+                &["agent::SendImmediately", "editor::NewlineAbove"],
+            ),
+            (
+                "cmd-shift-enter",
+                GIT_DIFF,
+                &["git::Amend", "editor::NewlineAbove"],
+            ),
+            (
+                "cmd-shift-enter",
+                NOTEBOOK,
+                &[
+                    "notebook::RunAll",
+                    "editor::NewlineAbove",
+                    "notebook::RunAll",
+                ],
+            ),
+            (
+                "cmd-shift-enter",
+                "Workspace > RatePredictionsModal > Editor mode=full",
+                &[
+                    "zeta::ThumbsUpActivePrediction",
+                    "editor::NewlineAbove",
+                    "zeta::ThumbsUpActivePrediction",
+                ],
+            ),
         ];
         assert_keymap_rows(
             "keymaps/default-macos.json",
@@ -6932,12 +6974,58 @@ mod tests {
             ("ctrl-s", WORKSPACE, &["workspace::SaveAll"]),
             ("ctrl-alt-shift-j", EDITOR, &["editor::SelectAllMatches"]),
             ("shift-escape", GIT_PANEL, &["workspace::CloseActiveDock"]),
-            ("shift shift", WORKSPACE, &["command_palette::Toggle"]),
+            (
+                "shift shift",
+                WORKSPACE,
+                &["command_palette::SearchEverywhere"],
+            ),
             ("+", PROJECT_PANEL, &["project_panel::ExpandSelectedEntry"]),
             (
                 "-",
                 PROJECT_PANEL,
                 &["project_panel::CollapseSelectedEntry"],
+            ),
+            (
+                "ctrl-shift-enter",
+                EDITOR,
+                &[
+                    "editor::CompleteCurrentStatement",
+                    "editor::NewlineAbove",
+                    "project_search::ToggleAllSearchResults",
+                ],
+            ),
+            (
+                "ctrl-shift-enter",
+                AGENT_EDITOR,
+                &["agent::SendImmediately", "editor::NewlineAbove"],
+            ),
+            (
+                "ctrl-shift-enter",
+                GIT_DIFF,
+                &[
+                    "git::Amend",
+                    "editor::NewlineAbove",
+                    "project_search::ToggleAllSearchResults",
+                ],
+            ),
+            (
+                "ctrl-shift-enter",
+                NOTEBOOK,
+                &[
+                    "notebook::RunAll",
+                    "editor::NewlineAbove",
+                    "notebook::RunAll",
+                    "project_search::ToggleAllSearchResults",
+                ],
+            ),
+            (
+                "ctrl-shift-enter",
+                "Workspace > Pane > Editor jupyter mode=full",
+                &[
+                    "repl::Run",
+                    "editor::NewlineAbove",
+                    "project_search::ToggleAllSearchResults",
+                ],
             ),
         ];
         for default_keymap in ["keymaps/default-linux.json", "keymaps/default-windows.json"] {
@@ -7000,6 +7088,7 @@ mod tests {
                 &["project_panel::NewDirectory"],
             ),
             ("ctrl-shift-/", EDITOR, &["editor::ToggleBlockComments"]),
+            ("ctrl-alt-shift-t", EDITOR, &["editor::RefactorThis"]),
         ];
         assert_keymap_rows(
             "keymaps/default-linux.json",
@@ -7034,6 +7123,11 @@ mod tests {
                 ],
             ),
             ("ctrl-shift-i", EDITOR, &["editor::Hover"]),
+            (
+                "ctrl-alt-shift-t",
+                EDITOR,
+                &["editor::RefactorThis", "pane::CloseOtherItems"],
+            ),
             (
                 "alt-left",
                 EDITOR,
@@ -7112,6 +7206,60 @@ mod tests {
                 "shift combined with a key that is reported without shift: {dead:?}"
             );
         });
+    }
+
+    /// Search Everywhere is reachable from every base keymap, so its Tab binding lives in the
+    /// specific overrides the application loads after them.
+    #[gpui::test]
+    fn test_search_everywhere_tab_switches_category(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+
+        for (default_keymap, overrides) in [
+            (
+                "keymaps/default-macos.json",
+                "keymaps/specific-overrides-macos.json",
+            ),
+            (
+                "keymaps/default-linux.json",
+                "keymaps/specific-overrides.json",
+            ),
+            (
+                "keymaps/default-windows.json",
+                "keymaps/specific-overrides.json",
+            ),
+        ] {
+            for (keystroke, expected) in [
+                (
+                    "tab",
+                    &[
+                        "command_palette::NextSearchEverywhereCategory",
+                        "picker::ConfirmCompletion",
+                        "editor::Tab",
+                        "menu::SelectNext",
+                    ][..],
+                ),
+                (
+                    "shift-tab",
+                    &[
+                        "command_palette::PreviousSearchEverywhereCategory",
+                        "editor::Backtab",
+                        "menu::SelectPrevious",
+                    ][..],
+                ),
+            ] {
+                assert_eq!(
+                    base_keymap_bindings_for(
+                        default_keymap,
+                        overrides,
+                        keystroke,
+                        "Workspace > SearchEverywhere > Picker > Editor mode=single_line",
+                        cx,
+                    ),
+                    expected,
+                    "{keystroke} in {default_keymap} with {overrides}",
+                );
+            }
+        }
     }
 
     #[gpui::test]

@@ -9,6 +9,7 @@ Verified on 2026-12-20 against IntelliJ IDEA 2026.1. `test_jetbrains_keymap_matc
 - IntelliJ IDEA 2026.1, installed application. `keymaps/$default.xml` and the `<keyboard-shortcut>` elements of the plugin descriptors without a `keymap` attribute form the parent keymap, which is the Windows keymap. `keymaps/Mac OS X 10.5+.xml` holds the shortcuts of the macOS scheme; every other action inherits the parent shortcut with Control and Command swapped. This gives 441 shortcuts for macOS and 401 for Windows.
 - [IntelliJ IDEA's top keyboard shortcuts](https://www.jetbrains.com/help/idea/mastering-keyboard-shortcuts.html) and [General editor settings](https://www.jetbrains.com/help/idea/settings-editor-general.html): "Use CamelHumps words" is off and "When moving by words" stops at the boundaries of the current word, unless the user changes them.
 - Zed: the [keymap assets](../../assets/keymaps) and the resolver in [keymap.rs](../../crates/gpui/src/keymap.rs).
+- IntelliJ IDEA's community sources, read for Complete Current Statement: [`SmartEnterProcessorWithFixers`](https://github.com/JetBrains/intellij-community/blob/master/platform/lang-impl/src/com/intellij/lang/SmartEnterProcessorWithFixers.java) and the [Rust plug-in's processor](https://github.com/intellij-rust/intellij-rust/blob/master/src/main/kotlin/org/rust/ide/typing/assist/RsSmartEnterProcessor.kt) with its tests.
 
 ## Rules for each IDEA shortcut
 
@@ -70,6 +71,8 @@ Contexts: "Editor" rows apply to all editors; "full" means `Editor && mode == fu
 | `ctrl-d`, `ctrl-shift-d`, `ctrl-alt-d` | Debug, Run, Debug with a chosen configuration | `debugger::Start`, `task::Spawn`, `debugger::Start` (partial: task picker); outside the agent panel | deleted a character, a subword; nothing |
 | `ctrl-left`, `ctrl-right` | Select Previous / Next Tab | `Pane > Editor && mode == full`: `pane::ActivatePreviousItem`, `pane::ActivateNextItem`; inputs inside the editor keep word movement | nothing |
 | `alt-shift-c` | Recent Changes | `editor::ShowLocalHistory` (partial) | nothing |
+| `cmd-shift-enter` (full, outside the agent, diffs, notebooks and the rate-predictions modal) | Complete Current Statement | `editor::CompleteCurrentStatement` (partial) | started a line above |
+| `ctrl-t` (full) | Refactor This | `editor::RefactorThis` (partial) | transposed characters |
 | `alt-left`, `alt-right`, `alt-shift-left`, `alt-shift-right` | Previous / Next Word, with selection | Zed default: `editor::MoveToPreviousWordStart`, `MoveToNextWordEnd`, `SelectToPreviousWordStart`, `SelectToNextWordEnd` | moved and selected by subword |
 | `ctrl-alt-b`, `ctrl-alt-f`, `ctrl-alt-shift-f` | Previous / Next Word, Next Word with selection | `editor::MoveToPreviousWordStart`, `MoveToNextWordEnd`, `SelectToNextWordEnd` | subword |
 
@@ -98,6 +101,7 @@ The subword bindings were removed instead of replaced. Upstream added them in ze
 | Keys | Context | IDEA action | Zed action | Before |
 |---|---|---|---|---|
 | `cmd-t` | Workspace | Update Project | `git::Pull` (partial: no dialog); `unbind` `project_symbols::Toggle` | opened project symbols |
+| `shift shift` | Workspace | Search Everywhere | `command_palette::SearchEverywhere` (partial); `tab` and `shift-tab` in it switch the category | opened the command palette |
 | `cmd-9`, `cmd-4` | Workspace | Version Control window, Run window | `git_panel::ToggleFocus`, `terminal_panel::ToggleFocus` (partial); `workspace::CloseActiveDock` inside the panel | resized a pane |
 | `cmd-2`, `cmd-3`, `cmd-8` | Workspace, Pane | Bookmarks, Find, Services windows | nothing | activated a pane |
 | `cmd-!` | Workspace | AI Assistant window | `agent::ToggleFocus` | nothing |
@@ -150,11 +154,19 @@ With a visible edit prediction, `alt-tab` keeps Zed's accept and previous-predic
 
 `cmd-shift-[`, `cmd-shift-]` in `Pane`: dead spellings of `cmd-{`, `cmd-}`, which are bound and select the previous and next tab as in IDEA.
 
+## Search Everywhere, Complete Current Statement and Refactor This
+
+The three actions were added for these keymaps, because IDEA's shortcuts had nothing to run. They are covered by tests and were not tried by hand in a running Zed.
+
+- **Search Everywhere** (`shift shift`) opens a picker over files, symbols and actions. Without a query it lists the recent files, and `tab` and `shift-tab` move between All, Files, Symbols and Actions, as in IDEA; they are bound in the specific overrides, so every base keymap gets them. Enter opens the chosen row without waiting for the language server, and closes the picker when no row is selected. The list stays empty while the language server has not answered. It does not search classes and text, list recent actions, or group the results by kind.
+- **Complete Current Statement** (`cmd-shift-enter`; `ctrl-shift-enter` on Linux and Windows) works on the line of the caret, in Rust, Java, JavaScript, TypeScript, JSX, TSX, C, C++ and C#; in other languages the key does nothing. A statement that lacks punctuation gets it and keeps the caret right after it: `let x = foo(1` becomes `let x = foo(1);`, also while the block around it is still open, and the punctuation goes in front of a trailing comment and of a semicolon that was typed too early. A statement that is complete starts a new line below. It adds up to two missing `)`, `]` and `}`, or as many as the brackets of the line leave open, and a semicolon on a complete statement of JavaScript and TypeScript. It differs from IDEA in what it leaves out: IDEA completes the statement wherever the caret is in it, here the caret has to be on the line where it ends; the braces of `if`, `for` and function headers, the comma of a match arm, a closing quote and punctuation on an earlier line of the statement are not added; a line that is followed by a more indented one is left alone. A statement that parses is never edited, where IDEA still puts a semicolon after the last expression of a block and takes its value away. It changes nothing in a file over 1 MiB, with a selection or several cursors, in a diff, or on a line that it cannot repair.
+- **Refactor This** (`ctrl-t` in an editor; `ctrl-alt-shift-t` on Linux and Windows) lists the actions of kind `refactor` that the language servers offer for the selection. A second press closes the list. When nothing is offered, Zed reports "No refactorings available" and the report hides by itself, as IDEA opens an empty popup. Rename, Change Signature and Move are not language-server refactorings and are not listed.
+
 ## Linux and Windows
 
 Same rules against the Windows keymap of IDEA:
 
-- Rebound: Move Statement (`ctrl-shift-up`, `ctrl-shift-down`), page selection (`ctrl-shift-pageup`, `ctrl-shift-pagedown`), fold and unfold (`ctrl-=`, `ctrl-+`, `ctrl--`, `ctrl-_`, `ctrl->`, `ctrl-.` and the Windows spellings `ctrl-shift-=`, `ctrl-shift--`, `ctrl-shift-.`), previous and next occurrence (`ctrl-alt-up`, `ctrl-alt-down`), auto-indent (`ctrl-alt-i`), completions (`ctrl-shift-space`, `ctrl-alt-space`), quick documentation, definition and type info (`ctrl-q`, `ctrl-shift-i`, `ctrl-shift-p`), find next (`ctrl-l`), matching brace (`ctrl-shift-m`, `editor::MoveToEnclosingBracket`), previous and next tab in editors (`alt-left`, `alt-right`), Surround With (`ctrl-alt-t`), Copy Paths and Copy Reference (`ctrl-shift-c`, `ctrl-alt-shift-c`), bookmarks (`f11`, `shift-f11`, `ctrl-f11`), Recent Changes (`alt-shift-c`), Update Project (`ctrl-t`), Run and Version Control windows (`alt-4`, `alt-9`), AI Assistant window (`alt-shift-1`), Run to Cursor (`alt-f9`), Branches (`ctrl-~`, `ctrl-shift-`` `), Jump to Source (`f4`).
+- Rebound: Move Statement (`ctrl-shift-up`, `ctrl-shift-down`), page selection (`ctrl-shift-pageup`, `ctrl-shift-pagedown`), fold and unfold (`ctrl-=`, `ctrl-+`, `ctrl--`, `ctrl-_`, `ctrl->`, `ctrl-.` and the Windows spellings `ctrl-shift-=`, `ctrl-shift--`, `ctrl-shift-.`), previous and next occurrence (`ctrl-alt-up`, `ctrl-alt-down`), auto-indent (`ctrl-alt-i`), completions (`ctrl-shift-space`, `ctrl-alt-space`), quick documentation, definition and type info (`ctrl-q`, `ctrl-shift-i`, `ctrl-shift-p`), find next (`ctrl-l`), matching brace (`ctrl-shift-m`, `editor::MoveToEnclosingBracket`), previous and next tab in editors (`alt-left`, `alt-right`), Surround With (`ctrl-alt-t`), Copy Paths and Copy Reference (`ctrl-shift-c`, `ctrl-alt-shift-c`), bookmarks (`f11`, `shift-f11`, `ctrl-f11`), Recent Changes (`alt-shift-c`), Update Project (`ctrl-t`), Run and Version Control windows (`alt-4`, `alt-9`), AI Assistant window (`alt-shift-1`), Run to Cursor (`alt-f9`), Branches (`ctrl-~`, `ctrl-shift-`` `), Jump to Source (`f4`), Search Everywhere (`shift shift`), Complete Current Statement (`ctrl-shift-enter`), Refactor This (`ctrl-alt-shift-t`).
 - Removed: Go to Declaration, Implementation and Type Declaration outside editors; `ctrl-shift-w` closes no window; `ctrl-q` quits nothing; `ctrl-o` opens no file list; the debug inspector, FPS overlay and worktree security switch lose their keys; Type Hierarchy (`ctrl-h`), code block edges (`ctrl-[`, `ctrl-]`, both spellings of `ctrl-shift-[` and `ctrl-shift-]`), Go to Endpoint, Recent Tests, Recent Locations, Shelve, Code With Me, Insert Live Template, Quick Switch Scheme, Recent Files options, Rerun Tests as a task picker.
 - Left as they are: `ctrl-n`, `alt-tab`, `alt-shift-tab` (IDEA does not bind them), word motion (Windows uses `ctrl-left`, `ctrl-right`), and every row whose Windows shortcut differs from macOS.
 
@@ -171,7 +183,10 @@ Same rules against the Windows keymap of IDEA:
 - `f12` and `shift-f12` do nothing instead of going to a definition or an implementation.
 - `cmd-shift-f8` opens the debug panel instead of jumping to the previous hunk.
 - `cmd-b`, `cmd-alt-b` and `cmd-shift-b` no longer toggle docks outside editors.
-- Linux and Windows: `ctrl-q` no longer quits, `ctrl-shift-w` no longer closes the window, `ctrl-shift-p` and `f1` no longer open the command palette, `f11` toggles a bookmark instead of switching to full screen, `alt-left` and `alt-right` switch tabs instead of moving by subword.
+- `cmd-shift-enter` completes the statement instead of starting a line above; `cmd-alt-enter` still does.
+- `ctrl-t` lists the refactorings instead of transposing characters.
+- `shift shift` opens Search Everywhere instead of the command palette; `cmd-shift-a` still does.
+- Linux and Windows: `ctrl-q` no longer quits, `ctrl-shift-w` no longer closes the window, `ctrl-shift-p` and `f1` no longer open the command palette, `f11` toggles a bookmark instead of switching to full screen, `alt-left` and `alt-right` switch tabs instead of moving by subword, `ctrl-shift-enter` completes the statement instead of starting a line below (`shift-enter` still does), `ctrl-alt-shift-t` lists refactorings.
 
 ## Verifying
 
@@ -179,13 +194,15 @@ Same rules against the Windows keymap of IDEA:
 cargo test --locked -p gpui_platform -p zed --features gpui_platform/runtime_shaders --bin zed jetbrains
 ```
 
-The test loads the default keymap and the overlay of each platform with the metadata the application gives them and compares the candidate list of each row. To check a new row, add it to the table with an empty list, read the resolved order from the failure, and keep it only when the first action is the intended one and every later action is one this record keeps.
+The test loads the default keymap and the overlay of each platform with the metadata the application gives them and compares the candidate list of each row. To check a new row, add it to the table with an empty list, read the resolved order from the failure, and keep it only when the first action is the intended one and every later action is one this record keeps. `test_search_everywhere_tab_switches_category` next to it pins `tab` and `shift-tab` in Search Everywhere on every platform.
+
+What the three added actions do is pinned next to their code: `crates/command_palette/src/search_everywhere.rs`, `crates/editor/src/statement_completion.rs` and `crates/editor/src/code_actions.rs`.
 
 ## Deferred
 
 IDEA shortcuts with no Zed action, in the order a developer is likely to miss them:
 
-1. Search Everywhere (`shift shift`), Complete Current Statement (`cmd-shift-enter`, `ctrl-shift-enter`), Refactor This (`ctrl-t` in an editor): the stacked branch.
+1. What the three added actions leave out: braces for `if`, `for` and function headers, the comma of a match arm and a closing quote in Complete Current Statement; classes, text, recent actions and results grouped by kind in Search Everywhere; Rename, Change Signature and Move and the numbers of the popup in Refactor This.
 2. Extract and introduce (`cmd-alt-m`, `cmd-alt-v`, `cmd-alt-p`, `cmd-alt-f`, `cmd-alt-c`, `cmd-alt-shift-a`, `cmd-alt-shift-p`), Inline, Change Signature (`cmd-f6`, `cmd-shift-f6`), Safe Delete, Generate, Surround With templates, Unwrap (`cmd-shift-delete`).
 3. Recent Files as a recency list (`cmd-e`), Recent Locations (`cmd-shift-e`), Recent Changes as a list of states (`alt-shift-c` opens the file history instead), New Scratch File (`cmd-shift-n`), Go to Test (`cmd-shift-t`), Go to Super Method (`cmd-u`), Go to Related Symbol (`ctrl-cmd-up`), Highlight Usages in File (`cmd-shift-f7`), Find Usages in File (`cmd-f7`), Show File Path (`cmd-alt-f12`), navigation history that scrolls to the edit first (`shift-cmd-backspace`).
 4. Clipboard history and paste from history (`cmd-shift-v`), paste as plain text (`cmd-alt-shift-v`), column selection mode (`cmd-shift-8`), numbered bookmarks (`ctrl-shift-1` to `ctrl-shift-9`, `ctrl-0` to `ctrl-9`), bookmarks window (`cmd-2`), Find window (`cmd-3`), Services window (`cmd-8`), mnemonic bookmarks with a chooser (`alt-cmd-f3`).
