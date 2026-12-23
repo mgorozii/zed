@@ -93,6 +93,6 @@ Two independent reviews of the whole change: by a developer used to IDEA's keyma
 ### Task 5: Record, review, merge
 
 - [x] `cargo fmt --all -- --check`, `./script/clippy -p gpui_platform -p command_palette -p editor -p zed --features gpui_platform/runtime_shaders`, the three test commands without a filter: 33, 1310 and 152 tests pass, 0 failed; clippy is clean and `cargo fmt` reports only the diff of `main` in `crates/zed/src/zed.rs`.
-- [ ] Update `docs/keymap-compatibility/README.md`: the new rows, the three workflows and their limits, the deferred list.
-- [ ] Update the pull request (title, body with the evidence, release notes), mark it ready, remove the review marker, merge.
-- [ ] `cargo clean` in the worktree, close the plan files of the earlier pull requests, update the notes.
+- [x] Update `docs/keymap-compatibility/README.md`: the new rows, the three workflows and their limits, the deferred list.
+- [x] Update the pull request (title, body with the evidence, release notes), mark it ready, remove the review marker, merge.
+- [x] `cargo clean` in the worktree, close the plan files of the earlier pull requests, update the notes.
