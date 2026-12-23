@@ -1,15 +1,15 @@
 ---
 title: Update Zed
-description: "Zed is designed to keep itself up to date automatically. You can always update this behavior in your settings."
+description: "Zed can keep itself up to date automatically. You control this behavior in your settings."
 ---
 
 # Update Zed
 
-Zed is designed to keep itself up to date automatically. You can always update this behavior in your settings.
+Zed can keep itself up to date automatically. You control this behavior in your settings.
 
 ## Auto-updates
 
-By default, Zed checks for updates and installs them automatically the next time you restart the app. You’ll always be running the latest version with no extra steps.
+Auto-updates are off by default. With `Auto Update` turned on, Zed checks for updates and installs them automatically the next time you restart the app. You’ll always be running the latest version with no extra steps.
 
 If an update is available, Zed will download it in the background and apply it on restart.
 
@@ -23,4 +23,4 @@ Type and select {#action zed::About}. A modal will appear with your version info
 
 ## How to control update behavior
 
-If you want to turn off auto-updates, open the Settings Editor (Cmd ,) and find `Auto Update` under General Settings.
+To turn auto-updates on or off, open the Settings Editor (Cmd ,) and find `Auto Update` under General Settings.
