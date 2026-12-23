@@ -4569,7 +4569,7 @@ Expected: at least one bucket under `$SMOKE/data` (the scan recorded `main.rs`) 
 
 Send the diff (`git diff 9c4be0217f..HEAD --stat` and the files) to the staff engineer persona with the spec and ask for merge blockers only. Fix every blocker with a test, rerun Step 1.
 
-- [ ] **Step 5: Push, merge, clean up**
+- [x] **Step 5: Push, merge, clean up**
 
 ```bash
 git push origin feature/local-history-tdd
@@ -4595,6 +4595,6 @@ Results of 2026-12-19:
 - Step 1, final tree: `editor` 1294 passed (26 for the window), `project` 179 (54 for storage and the writer), `language` 201, `project_panel` 152, 0 failed; the clippy script and `cargo fmt --check` are clean; `cargo test -p zed --bin zed keymap` passes its 5 tests.
 - Step 1, run again on the final tree: one upstream test of `language` (`test_with_parser_resets_after_cancellation`) failed once in five full runs and passed in isolation and in four more full runs; it shares the parser pool with other tests and this branch does not touch it.
 
-- [ ] **Step 6: Record the outcome**
+- [x] **Step 6: Record the outcome**
 
 Update the memory file `fork-pr-readiness-2026-12.md` with the merge and move on to PR #3.

@@ -695,7 +695,7 @@
 
 ### Task 7: Merge
 
-- [ ] **Step 1: Tick the remaining steps of the Local History plan**
+- [x] **Step 1: Tick the remaining steps of the Local History plan**
 
   In `docs/superpowers/plans/2026-12-19-local-history-hardening.md`, Task 12 Steps 5 and 6.
 
@@ -709,6 +709,6 @@
   gh pr merge 3 --repo mgorozii/zed --merge
   ```
 
-- [ ] **Step 4: Clean the worktree's build directory**
+- [x] **Step 4: Clean the worktree's build directory**
 
   `cargo clean` in `/Users/max/projects/zed-pr-check` once the stacked branch is done too, then report the size.
