@@ -760,7 +760,7 @@ mod tests {
     use super::*;
     use clock::FakeSystemClock;
 
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, UpdateGlobal};
     use http_client::FakeHttpClient;
     use std::collections::HashMap;
     use telemetry_events::FlexibleEvent;
@@ -772,7 +772,7 @@ mod tests {
         executor: BackgroundExecutor,
         cx: &mut TestAppContext,
     ) {
-        init_test(cx);
+        init_test_with_metrics(cx);
         let clock = Arc::new(FakeSystemClock::new());
         let http = FakeHttpClient::with_200_response();
         let system_id = Some("system_id".to_string());
@@ -849,7 +849,7 @@ mod tests {
         executor: BackgroundExecutor,
         cx: &mut TestAppContext,
     ) {
-        init_test(cx);
+        init_test_with_metrics(cx);
         let clock = Arc::new(FakeSystemClock::new());
         let http = FakeHttpClient::with_200_response();
         let system_id = Some("system_id".to_string());
@@ -898,7 +898,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_report_remote_event_tags_origin(cx: &mut TestAppContext) {
-        init_test(cx);
+        init_test_with_metrics(cx);
         let clock = Arc::new(FakeSystemClock::new());
         let http = FakeHttpClient::with_200_response();
 
@@ -967,6 +967,44 @@ mod tests {
             event.event_properties.get("remote_architecture"),
             Some(&serde_json::Value::String("aarch64".to_string()))
         );
+    }
+
+    #[gpui::test]
+    async fn test_telemetry_is_off_by_default(cx: &mut TestAppContext) {
+        init_test(cx);
+        let clock = Arc::new(FakeSystemClock::new());
+        let http = FakeHttpClient::with_200_response();
+
+        let telemetry = cx.update(|cx| {
+            let telemetry = Telemetry::new(clock.clone(), http, cx);
+            telemetry.start(None, None, "session_id".to_string(), cx);
+            telemetry
+        });
+
+        assert!(!telemetry.metrics_enabled());
+        assert!(!telemetry.diagnostics_enabled());
+
+        let event = FlexibleEvent {
+            event_type: "test".to_string(),
+            event_properties: HashMap::from_iter([(
+                "test_key".to_string(),
+                serde_json::Value::String("test_value".to_string()),
+            )]),
+        };
+
+        cx.update(|_| {
+            telemetry.report_event(Event::Flexible(event.clone()));
+            telemetry
+                .report_remote_event(
+                    &serde_json::to_string(&event).unwrap(),
+                    "ssh",
+                    "Linux".to_string(),
+                    None,
+                    "aarch64".to_string(),
+                )
+                .unwrap();
+            assert!(is_empty_state(&telemetry));
+        });
     }
 
     #[gpui::test]
@@ -1086,6 +1124,17 @@ mod tests {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
+        });
+    }
+
+    fn init_test_with_metrics(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.telemetry.get_or_insert_default().metrics = Some(true);
+                });
+            });
         });
     }
 
